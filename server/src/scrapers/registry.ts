@@ -9,7 +9,10 @@
 // NOTE: Manual is used for testing and shold not be called in production
 
 import type { Env } from '../worker';
+import { run as runArchitecture, scrapeArchitecture } from './architecture';
+import { run as runCivicLeadership, scrapeCivicLeadership } from './civicLeadership';
 import { run as runCockrell, scrapeCockrell } from './cockrell';
+import { run as runCs, scrapeCs } from './cs';
 import { run as runEducation, scrapeEducation } from './education';
 import { run as runFineArts, scrapeFineArts } from './finearts';
 // disabled to remove noisy events
@@ -18,7 +21,9 @@ import { run as runFineArts, scrapeFineArts } from './finearts';
 // touches the events table. See scrapers/hornslinkOrgs.ts. It runs on its own
 // daily cron, not the 6-hour event sweep, so it is absent from SCRAPERS.
 import { run as runHornsLinkOrgs, manual as manualHornsLinkOrgs } from './hornslinkOrgs';
+import { run as runIschool, scrapeIschool } from './ischool';
 import { run as runLawSchool, scrapeLawSchool } from './lawSchool';
+import { run as runLbj, scrapeLbj } from './lbj';
 import { run as runLiberalArts, scrapeLiberalArts } from './liberalArts';
 import { run as runMccombs, scrapeMccombs } from './mccombs';
 import { run as runMoody, scrapeMoody } from './moody';
@@ -34,7 +39,12 @@ export interface ScraperEntry {
 }
 
 export const SCRAPERS: ScraperEntry[] = [
-  // disabled to remove noisy events
+  // Disabled to remove noisy events. THIS ALSO TURNS OFF ORG PAGES (LOOP-310):
+  // hornslink is the only scraper that sets organization.sourceOrgId, so it is
+  // the only source of events.host_organization_id. With it off, no scraped
+  // event has a host org, and GET /orgs/:orgId/events, org profile events and
+  // org avatars on event cards come up empty for every scraped org. Re-enabling
+  // it, or resolving hosts some other way, is the open decision on LOOP-310.
   // { name: 'hornslink', run: runHornsLink, manual: scrapeHornsLink },
   { name: 'texasToday', run: runTexasToday },
   { name: 'mccombs', run: runMccombs, manual: scrapeMccombs },
@@ -45,7 +55,12 @@ export const SCRAPERS: ScraperEntry[] = [
   { name: 'cockrell', run: runCockrell, manual: scrapeCockrell },
   { name: 'education', run: runEducation, manual: scrapeEducation },
   { name: 'cofa', run: runFineArts, manual: scrapeFineArts },
+  { name: 'ischool', run: runIschool, manual: scrapeIschool },
   { name: 'nursing', run: runNursing, manual: scrapeNursing },
+  { name: 'civicLeadership', run: runCivicLeadership, manual: scrapeCivicLeadership },
+  { name: 'lbj', run: runLbj, manual: scrapeLbj },
+  { name: 'soa', run: runArchitecture, manual: scrapeArchitecture },
+  { name: 'cs', run: runCs, manual: scrapeCs },
   // cns and pharmacy are retired from the cron (LOOP-309), not deleted. Both
   // read calendar.utexas.edu scoped by group_id, and both groups are EMPTY:
   // 0 events over a 365-day window, re-checked with the corrected page size.

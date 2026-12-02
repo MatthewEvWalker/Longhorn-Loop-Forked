@@ -62,9 +62,11 @@
 
   /* Filled buttons. White text sits on this, so it can't lighten in dark. */
   --lhl-brand: 157 75 6; /* #9D4B06 */
-  /* Accent TEXT (links, "Edit"/"Done"). Darker than brand in light so it
-     clears 4.5:1 on the page; much lighter in dark for the same reason. */
-  --lhl-accent: 168 75 0; /* #A84B00 */
+  /* Orange TEXT: section eyebrows ("You Might Like", "GOOD EVENING"), the
+     event category line, links, "See all". The same burnt orange as brand in
+     light, so every orange word in the app is one colour (6.4:1 on white).
+     Much lighter in dark, where brand as text is only ~3.4:1. */
+  --lhl-accent: 157 75 6; /* #9D4B06 */
   /* Tinted fill behind a selected card / saved state. */
   --lhl-brand-soft: 255 245 229; /* #FFF5E5 */
 
@@ -89,6 +91,17 @@
      (LOOP-312, Figma "Profile - My Events V4"). A fill only -- nothing is ever
      written on it, which is why it is not held to a text-contrast bar. */
   --lhl-cover: 241 179 135; /* #F1B387 */
+
+  /* The org redesign's light-orange fill (Figma "LHL Light Orange Fill") --
+     date tiles, the Add/Going pills, "Open to new members", the pinned post.
+     Stronger than --lhl-brand-soft (#FFF5E5) on purpose: those chips sit on a
+     WHITE card, where brand-soft all but vanishes. Burnt-orange text on it
+     clears 4.5:1 (~5.7:1). */
+  --lhl-brand-tint: 246 233 219; /* #F6E9DB */
+  /* The salmon band behind an ORG's picture (Figma "Org Page"). Its own token
+     rather than --lhl-cover so a person's profile and an org's page stay
+     distinguishable at a glance, which is what the design is doing. Fill only. */
+  --lhl-org-cover: 243 151 127; /* #F3977F */
 }
 
 /* NativeWind does not put a real `.dark` wrapper around native views.
@@ -119,7 +132,12 @@
   --lhl-border-soft: 51 57 66; /* #333942 */
 
   --lhl-brand: 189 85 0; /* #BD5500  unchanged; white text still clears AA */
-  --lhl-accent: 240 151 92; /* #F0975C */
+  /* Orange TEXT and the icons beside it ("See all ›", eyebrows). A burnt
+     orange, not the old peach #F0975C, so it reads as the same orange as the
+     buttons. Not brand itself: #BD5500 is 3.4:1 on a card. #F27D24 is the
+     deepest orange in that hue clearing 4.5:1 on the page, card, muted card
+     and the brand-tint / brand-soft chips (worst case 4.6:1, on brand-tint). */
+  --lhl-accent: 242 125 36; /* #F27D24 */
   --lhl-brand-soft: 58 38 18; /* #3A2612 */
 
   --lhl-destructive: 255 107 99; /* #FF6B63 */
@@ -142,4 +160,10 @@
      same band, and dark enough that it doesn't glare above a #14171C page --
      the light value sits ~1.6:1 off its page, this sits ~1.7:1 off its own. */
   --lhl-cover: 92 54 28; /* #5C361C */
+
+  /* A step warmer and lighter than --lhl-brand-soft so the tint still reads as
+     a chip on the dark surface (#1D2128); --lhl-accent text on it clears 4.5:1 (~4.6:1). */
+  --lhl-brand-tint: 72 46 24; /* #482E18 */
+  /* The salmon taken down to a muted brick, same reasoning as --lhl-cover. */
+  --lhl-org-cover: 110 52 38; /* #6E3426 */
 }

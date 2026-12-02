@@ -17,7 +17,9 @@
 //      server-validated action that can fail on its own terms ("link was not
 //      found"), so it can't sit in local form state waiting for a Save that
 //      might never come. That's also why removing a social doesn't mark the
-//      form dirty — it's already persisted. The avatar behaves the same way.
+//      form dirty — it's already persisted. The picture is the same idea one
+//      step further: it has its own screen (profile/edit-picture.tsx) that
+//      saves on its own, so this form's Save never sends it.
 //   2. Everything else is deferred and diffed against the loaded profile, so
 //      Save only lights up on a real change and backing out with edits
 //      pending raises LeaveWithoutSavingModal (LOOP-182).
@@ -28,12 +30,11 @@ import LeaveWithoutSavingModal from '@/app/components/modals/LeaveWithoutSavingM
 import OpenLinkModal, { useOpenLinkGuard } from '@/app/components/modals/OpenLinkModal';
 import PillDropdownField from '@/app/components/inputs/PillDropdownField';
 import SearchablePillDropdownField from '@/app/components/inputs/SearchablePillDropdownField';
-import AvatarPickerModal from '@/app/components/profile/AvatarPickerModal';
 import { AvatarDisplay } from '@/app/components/profile/AvatarDisplay';
 import { useOnboarding } from '@/app/context/OnboardingContext';
 import { ApiError, api } from '@/app/lib/api';
 import { ALL_INTEREST_TAGS, INTEREST_CATEGORIES } from '@/app/lib/interestCategories';
-import { MAJORS } from '@/app/lib/majors';
+import { majorsForYear, normalizeMajors, partitionMajorsForYear } from '@/app/lib/majors';
 import { user as userKeys } from '@/app/lib/queryKeys';
 import { YEAR_OPTIONS, normalizeYear } from '@/app/lib/yearOptions';
 import type { LinkedSocial, SocialPlatformId } from '@/app/lib/socialPlatforms';
@@ -63,12 +64,6 @@ import { BIO_WARN_REMAINING, MAX_BIO, normalizeBio } from '@/shared/bio';
 const UNIQUE_CLASS_OPTIONS = ['First Generation', 'International', 'Transfer', 'Not Applicable'];
 const MAX_NAME = 50;
 const MAX_SOCIALS = 3;
-
-// Kamsi's profile-customization-bugbash branch replaces this preset picker
-// with a full Bevo customize screen and isn't merged yet. Rest of Edit
-// Profile stays live; only the "Edit photo" -> avatar grid path is switched
-// off here so it's a one-line flip back on once that work lands.
-const AVATAR_PICKER_ENABLED = false;
 
 interface MeResponse {
   user: {
@@ -121,6 +116,8 @@ export default function EditProfileScreen() {
   const [year, setYear] = useState('');
   const [bio, setBio] = useState('');
   const [majors, setMajors] = useState<string[]>([]);
+  // Majors the last classification change dropped, shown under the field.
+  const [droppedMajors, setDroppedMajors] = useState<string[]>([]);
   const [uniqueClass, setUniqueClass] = useState<string[]>([]);
   const [tags, setTags] = useState<string[]>([]);
   const [isEditingInterests, setIsEditingInterests] = useState(false);
@@ -129,7 +126,6 @@ export default function EditProfileScreen() {
 
   // --- Modal state ---------------------------------------------------------
   const [showPicker, setShowPicker] = useState(false);
-  const [showAvatarPicker, setShowAvatarPicker] = useState(false);
   const [pendingPlatform, setPendingPlatform] = useState<SocialPlatformId | null>(null);
   const [showLeaveModal, setShowLeaveModal] = useState(false);
 
@@ -147,7 +143,10 @@ export default function EditProfileScreen() {
     // spelling was corrected has to still light its pill. See app/lib/yearOptions.ts.
     setYear(normalizeYear(loaded.year_classification));
     setBio(loaded.bio ?? '');
-    setMajors(loaded.majors ?? []);
+    // normalizeMajors maps renamed programs forward (e.g. Information
+    // Technology and Management -> Business Technology and AI), like
+    // normalizeYear above. See app/lib/majors.ts.
+    setMajors(normalizeMajors(loaded.majors));
     setUniqueClass(loaded.unique_classification ?? []);
     setTags(loaded.tags ?? []);
   }, [loaded]);
@@ -172,7 +171,9 @@ export default function EditProfileScreen() {
       // the way out. The correction still gets written on the next real save.
       year !== normalizeYear(loaded.year_classification) ||
       (normalizeBio(bio) ?? '') !== (loaded.bio ?? '') ||
-      !sameSet(majors, loaded.majors ?? []) ||
+      // Normalized for the same reason as year: a renamed major must not open
+      // the screen already dirty.
+      !sameSet(majors, normalizeMajors(loaded.majors)) ||
       !sameSet(uniqueClass, loaded.unique_classification ?? []) ||
       !sameSet(tags, loaded.tags ?? [])
     );
@@ -193,11 +194,6 @@ export default function EditProfileScreen() {
           tags,
         },
       }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: userKeys.me() }),
-  });
-
-  const saveAvatar = useMutation({
-    mutationFn: (avatar: number) => api.patch('/users/me/profile', { token, body: { avatar } }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: userKeys.me() }),
   });
 
@@ -339,18 +335,18 @@ export default function EditProfileScreen() {
               <View className="h-[92px] w-[92px] overflow-hidden rounded-full border-2 border-lhlInk bg-lhlPlaceholderGrey">
                 {loaded ? <AvatarDisplay user={loaded} size={92} /> : null}
               </View>
-              {AVATAR_PICKER_ENABLED ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Edit photo"
-                  onPress={() => setShowAvatarPicker(true)}
-                  className="mt-[10px] rounded-full border border-lhlInk bg-lhlSurface px-[16px] py-[5px]"
-                >
-                  <Text className="font-['Roboto-Flex'] text-[12px] font-medium text-lhlInk">
-                    Edit photo
-                  </Text>
-                </Pressable>
-              ) : null}
+              {/* Opens Edit Profile Picture (LOOP-253), which replaced the
+                  six-preset grid that used to sit behind this button. */}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Edit photo"
+                onPress={() => router.push('/profile/edit-picture')}
+                className="mt-[10px] rounded-full border border-lhlInk bg-lhlSurface px-[16px] py-[5px]"
+              >
+                <Text className="font-['Roboto-Flex'] text-[12px] font-medium text-lhlInk">
+                  Edit photo
+                </Text>
+              </Pressable>
             </View>
 
             {/* First / Last name */}
@@ -479,20 +475,9 @@ export default function EditProfileScreen() {
               </View>
             </View>
 
-            {/* Majors */}
-            <View className="mt-[18px]">
-              <SearchablePillDropdownField
-                label="Whats your major(s)?"
-                leftIcon={<LhlSearchIcon size={14} color={colors.inkSecondary} />}
-                placeholder="Search for your major..."
-                options={MAJORS}
-                selectedValues={majors}
-                onSelect={setMajors}
-                borderRadius={6}
-              />
-            </View>
-
-            {/* Classification — pills, kept over the frame's dropdown */}
+            {/* Classification before majors, as in onboarding: it decides
+                which major list is offered (LOOP-299). Pills, kept over the
+                frame's dropdown. */}
             <View className="mt-[18px]">
               <FieldLabel>Classification</FieldLabel>
               <View className="flex-row flex-wrap gap-[8px]">
@@ -503,7 +488,14 @@ export default function EditProfileScreen() {
                       key={option}
                       accessibilityRole="button"
                       accessibilityState={{ selected: isSelected }}
-                      onPress={() => setYear(isSelected ? '' : option)}
+                      onPress={() => {
+                        const next = isSelected ? '' : option;
+                        setYear(next);
+                        // Drop majors the new level doesn't offer, and say so.
+                        const { kept, removed } = partitionMajorsForYear(majors, next);
+                        setMajors(kept);
+                        setDroppedMajors(removed);
+                      }}
                       className={`rounded-full border px-[14px] py-[7px] ${
                         isSelected
                           ? 'border-lhlBurntOrange bg-lhlBurntOrange'
@@ -521,6 +513,27 @@ export default function EditProfileScreen() {
                   );
                 })}
               </View>
+            </View>
+
+            {/* Majors. No year (an older profile) offers both lists. */}
+            <View className="mt-[18px]">
+              <SearchablePillDropdownField
+                label="Whats your major(s)?"
+                leftIcon={<LhlSearchIcon size={14} color={colors.inkSecondary} />}
+                placeholder="Search for your major..."
+                options={[...majorsForYear(year)]}
+                selectedValues={majors}
+                onSelect={(values) => {
+                  setMajors(values);
+                  setDroppedMajors([]);
+                }}
+                borderRadius={6}
+              />
+              {droppedMajors.length > 0 ? (
+                <Text className="mt-[6px] font-['Roboto-Flex'] text-[12px] text-lhlSecondaryTextGrey">
+                  {`Removed ${droppedMajors.join(', ')}: not offered for ${year} students.`}
+                </Text>
+              ) : null}
             </View>
 
             {/* Unique Classification — onboarding collects this and nothing
@@ -648,13 +661,6 @@ export default function EditProfileScreen() {
       </KeyboardAvoidingView>
 
       {/* --- Modals --- */}
-      <AvatarPickerModal
-        visible={showAvatarPicker}
-        value={loaded?.avatar ?? null}
-        onSelect={(id) => saveAvatar.mutate(id)}
-        onClose={() => setShowAvatarPicker(false)}
-      />
-
       <ChooseApplicationModal
         visible={showPicker}
         connected={connected}

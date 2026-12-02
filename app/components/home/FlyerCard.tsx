@@ -9,21 +9,15 @@
 
 import type { ApiEvent } from '@/app/components/EventCard';
 import EventFlyerPlaceholder from '@/app/components/EventFlyerPlaceholder';
-import BookmarkGlyph from '@/app/components/icons/BookmarkGlyph';
-import {
-  DIM,
-  OVERLAY_TEXT,
-  PILL_FILL,
-  SCRIM_CLEAR,
-  SCRIM_DARK,
-} from '@/app/components/home/overlay';
+import CaptionScrim from '@/app/components/home/CaptionScrim';
+import { DIM, OVERLAY_TEXT, PILL_FILL } from '@/app/components/home/overlay';
 import { formatDay, formatMonthDay, formatTimeCompact } from '@/app/components/home/when';
+import BookmarkGlyph from '@/app/components/icons/BookmarkGlyph';
 import { useThemeColors } from '@/app/lib/themeColors';
 import LocationIcon from '@/assets/images/location.svg';
 import VerifiedIcon from '@/assets/images/verified.svg';
-import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
-import React from 'react';
+import { useState } from 'react';
 import { Image, Pressable, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
 // Home's carousel width. The card keeps this shape (164 x 236) at any width, so
@@ -52,6 +46,7 @@ interface FlyerCardProps {
   onToggleSave: (eventId: number) => void;
   /** Card width; the height follows from the card's fixed proportions. */
   width?: number;
+  placeholderVariant?: 'tower' | 'fractalGlass';
 }
 
 export default function FlyerCard({
@@ -59,9 +54,13 @@ export default function FlyerCard({
   isSaved,
   onToggleSave,
   width = FLYER_CARD_WIDTH,
+  placeholderVariant,
 }: FlyerCardProps) {
   const colors = useThemeColors();
   const router = useRouter();
+
+  const flyerUri = item.image_url?.trim();
+  const [failedFlyerUri, setFailedFlyerUri] = useState<string>();
 
   // "Sat 8/21 · 1 PM". Dropped entirely for an unparseable date rather than
   // showing a pill that says " · ".
@@ -83,22 +82,18 @@ export default function FlyerCard({
         backgroundColor: colors.placeholder,
       }}
     >
-      {item.image_url ? (
+      {flyerUri && flyerUri !== failedFlyerUri ? (
         <Image
-          source={{ uri: item.image_url }}
+          source={{ uri: flyerUri }}
           style={StyleSheet.absoluteFill}
           resizeMode="cover"
+          onError={() => setFailedFlyerUri(flyerUri)}
         />
       ) : (
-        <EventFlyerPlaceholder seed={item.id} />
+        <EventFlyerPlaceholder seed={item.id} variant={placeholderVariant} />
       )}
       <View style={[StyleSheet.absoluteFill, { backgroundColor: DIM }]} pointerEvents="none" />
-      <LinearGradient
-        colors={[SCRIM_CLEAR, SCRIM_DARK]}
-        locations={[0.4, 1]}
-        style={StyleSheet.absoluteFill}
-        pointerEvents="none"
-      />
+      <CaptionScrim />
 
       {when ? (
         <View
@@ -168,7 +163,10 @@ export default function FlyerCard({
         <Text
           style={{
             color: OVERLAY_TEXT,
-            fontFamily: 'Roboto-Flex-Bold',
+            // SemiBold, not Bold: with CaptionScrim behind it the title no longer
+            // needs the extra weight to hold up on a bright flyer, and SemiBold
+            // matches the Spotlight titles above.
+            fontFamily: 'Roboto-Flex-SemiBold',
             fontSize: 18,
             lineHeight: 22,
           }}

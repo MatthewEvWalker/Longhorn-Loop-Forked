@@ -46,6 +46,7 @@ import {
   ORG_SORT_OPTIONS,
   isOrgCategory,
   isOrgSort,
+  type OrgCategory,
   type OrgClaimState,
   type OrgSortOption,
 } from '../../../shared/orgRegistration';
@@ -61,6 +62,25 @@ import {
   updateMeeting,
 } from '../lib/orgMeetings';
 import { MAX_MEETINGS_PER_ORG, validateMeeting } from '../../../shared/orgMeetings';
+import { SQL_NOW_ISO } from '../lib/eventDatetime';
+import { createOrgPost, deleteOrgPost, listOrgPosts, updateOrgPost } from '../lib/orgPosts';
+import {
+  ORG_POSTS_MAX_PAGE_SIZE,
+  ORG_POSTS_PAGE_SIZE,
+  validateOrgPost,
+} from '../../../shared/orgPosts';
+import {
+  MAX_ORG_SOCIALS,
+  validateContactEmail,
+  validateOfficerTitle,
+} from '../../../shared/orgContact';
+import { getSocialPlatform } from '../../../shared/socialPlatforms';
+import {
+  isSocialPlatformId,
+  probeSocialUrl,
+  socialUrlErrorMessage,
+  validateSocialUrl,
+} from '../lib/socialLinks';
 
 export const orgRoutes = new Hono<{ Bindings: Env }>();
 
@@ -139,6 +159,46 @@ orgRoutes.get('/mine', async (c) => {
     organizations: (results as Record<string, unknown>[]).map((o) => ({
       ...o,
       verified: Number(o.verified) === 1,
+    })),
+  });
+});
+
+// GET /orgs/following -- every org the caller follows (LOOP-331).
+//
+// The Orgs tab's "Your Orgs" list is two sets: orgs the caller is ON (/mine,
+// the management team) and orgs they FOLLOW. Nothing listed the second set --
+// /settings/followed-orgs is the notification toggles, not the orgs -- and
+// paging /orgs/search for is_following rows would mean walking the whole
+// directory to find a handful.
+//
+// Orgs the caller also belongs to are left in: the client merges the two lists
+// and lets membership win, which keeps this route a plain read with no opinion
+// about how the tab presents the overlap.
+//
+// MUST stay above /:orgId, like /mine.
+orgRoutes.get('/following', async (c) => {
+  const auth = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
+  if (!auth) return c.json({ error: 'UNAUTHORIZED' }, 401);
+
+  const userId = await getUserId(c.env.DB, auth.email);
+  if (!userId) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT o.id, o.name, o.profile_picture, o.verified, o.category,
+            (SELECT COUNT(*) FROM org_followers f2 WHERE f2.org_id = o.id) AS follower_count
+       FROM org_followers f
+       JOIN organizations o ON o.id = f.org_id
+      WHERE f.user_id = ?
+      ORDER BY o.name COLLATE NOCASE ASC`,
+  )
+    .bind(userId)
+    .all();
+
+  return c.json({
+    organizations: (results as Record<string, unknown>[]).map((o) => ({
+      ...o,
+      verified: Number(o.verified) === 1,
+      follower_count: Number(o.follower_count ?? 0),
     })),
   });
 });
@@ -266,6 +326,43 @@ interface OrgSearchCursor {
   k: (string | number)[];
 }
 
+// GET /orgs/category-counts -- how many orgs are filed under each category,
+// for the "12 orgs" line on the Orgs tab's Browse by Category tiles.
+//
+// Its own endpoint rather than a total on /orgs/search: search is keyset-paged
+// and never counts, and the tiles would otherwise have to walk every page of
+// every category on each visit. One GROUP BY over `organizations` is cheap.
+//
+// Counts the same set the tile opens: a tile taps through to
+// /orgs/search?category=X with no other filter, so this applies none either.
+// Every category is present, zero included, so the client never has to tell
+// "no orgs" from "field missing". Rows whose category is NULL or a legacy
+// value outside ORG_CATEGORIES are ignored -- no tile could show them.
+//
+// MUST stay above /:orgId (see above).
+orgRoutes.get('/category-counts', async (c) => {
+  const auth = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
+  if (!auth) return c.json({ error: 'UNAUTHORIZED' }, 401);
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT category, COUNT(*) AS n
+       FROM organizations
+      WHERE category IN (${ORG_CATEGORIES.map(() => '?').join(', ')})
+      GROUP BY category`,
+  )
+    .bind(...ORG_CATEGORIES)
+    .all<{ category: string; n: number }>();
+
+  const counts = Object.fromEntries(ORG_CATEGORIES.map((cat) => [cat, 0])) as Record<
+    OrgCategory,
+    number
+  >;
+  for (const row of results ?? []) {
+    if (isOrgCategory(row.category)) counts[row.category] = Number(row.n);
+  }
+  return c.json({ counts });
+});
+
 // GET /orgs/search -- the org directory (LOOP-141 "Find your organization",
 // grown by LOOP-264 into the browsable list behind Explore's Orgs toggle).
 //
@@ -389,7 +486,7 @@ orgRoutes.get('/search', async (c) => {
       `EXISTS (SELECT 1 FROM events e
                 WHERE e.host_organization_id = o.id
                   AND e.status = 'active'
-                  AND e.start_datetime > datetime('now'))`,
+                  AND e.start_datetime > ${SQL_NOW_ISO})`,
     );
   }
 
@@ -455,6 +552,10 @@ orgRoutes.get('/search', async (c) => {
         // All-time, for the Explore card's meta line (LOOP-293). Distinct
         // from trending_score, which only counts the past 7 days.
         follower_count: Number(o.follower_count ?? 0),
+        // The 7-day follow count `trending` already ranks by, exposed for the
+        // Orgs tab's "+142 this week" chip (LOOP-332). The same number, so the
+        // chip can never disagree with the order the cards came back in.
+        followers_this_week: Number(o.trending_score ?? 0),
         // Whether the caller follows this org, so a Follow button can start in
         // the right state instead of always reading "Follow".
         is_following: Number(o.is_following) === 1,
@@ -1000,7 +1101,7 @@ orgRoutes.get('/:orgId/members', async (c) => {
   const { results: members } = await c.env.DB.prepare(
     `SELECT u.id, u.first_name, u.last_name, u.email, u.avatar, u.year_classification,
             (SELECT major FROM user_majors WHERE user_id = u.id ORDER BY id ASC LIMIT 1) AS major,
-            m.role, m.created_at
+            m.role, m.title, m.created_at
      FROM org_members m
      JOIN users u ON u.id = m.user_id
      WHERE m.org_id = ?
@@ -1555,7 +1656,7 @@ orgRoutes.get('/:orgId/profile', async (c) => {
   if (Number.isNaN(orgId)) return c.json({ error: 'INVALID_ORG_ID' }, 400);
 
   const org = await c.env.DB.prepare(
-    `SELECT id, name, slug, profile_picture, verified, category, bio
+    `SELECT id, name, slug, profile_picture, verified, category, bio, contact_email
        FROM organizations WHERE id = ?`,
   )
     .bind(orgId)
@@ -1587,17 +1688,173 @@ orgRoutes.get('/:orgId/profile', async (c) => {
     .bind(orgId, viewerId)
     .first();
 
+  // The People tab (LOOP-334): who runs the org, and how many of them there
+  // are. org_members is the management team -- admins and editors -- so that is
+  // what both of these count; there is no regular-member role yet (LOOP-336).
+  //
+  // Names and role only. No email, no user id: the console's /members route
+  // carries those and stays members-only, while this page is readable by any
+  // signed-in student, and "who are the officers" is the public half of that.
+  const { results: leaders } = await c.env.DB.prepare(
+    `SELECT u.first_name, u.last_name, m.role, m.title
+       FROM org_members m
+       JOIN users u ON u.id = m.user_id
+      WHERE m.org_id = ?
+      ORDER BY CASE m.role WHEN 'admin' THEN 0 ELSE 1 END, u.first_name ASC, u.last_name ASC`,
+  )
+    .bind(orgId)
+    .all();
+
+  // The social squares under the bio (LOOP-337). Public, like the bio.
+  const { results: socials } = await c.env.DB.prepare(
+    'SELECT platform, url FROM org_socials WHERE org_id = ? ORDER BY created_at ASC, platform ASC',
+  )
+    .bind(orgId)
+    .all();
+
   return c.json({
+    socials,
     org: {
       ...org,
       verified: Number(org.verified) === 1,
       follower_count: (followers?.c as number) ?? 0,
       following_count: (following?.c as number) ?? 0,
+      member_count: leaders.length,
     },
+    leadership: (leaders as Record<string, unknown>[]).map((l) => ({
+      first_name: String(l.first_name ?? ''),
+      last_name: String(l.last_name ?? ''),
+      role: l.role as OrgRole,
+      // "President" where the org has set one; the client falls back to the role.
+      title: (l.title as string | null) ?? null,
+    })),
     is_following: !!isFollowing,
     is_member: !!membership,
     role: (membership?.role as string) ?? null,
   });
+});
+
+// Socials, public contact email, officer titles (LOOP-337). Admin-only
+// writes, like the bio. The reads ride on GET /orgs/:orgId/profile.
+//
+//   POST   /orgs/:orgId/socials                  { platform, url }
+//   DELETE /orgs/:orgId/socials/:platform
+//   PUT    /orgs/:orgId/contact-email            { contact_email: string | null }
+//   PUT    /orgs/:orgId/members/:userId/title    { title: string | null }
+//
+// Separate small routes rather than more keys on PATCH /orgs/:orgId and the
+// role PATCH: both of those treat a missing key as a malformed request
+// (test_org_bio_sql.ts pins it for bio), and widening them would change that.
+//
+// Not here: "Ask a question", the relay that keeps the asker's email private.
+// It needs abuse limits and an officer notification path decided first.
+orgRoutes.post('/:orgId/socials', async (c) => {
+  const member = await resolveMembership(c);
+  if (!member.ok) return c.json({ error: member.error }, member.status);
+  if (member.role !== 'admin') return c.json({ error: 'FORBIDDEN' }, 403);
+
+  const body = await c.req.json().catch(() => null);
+  const platform = body && typeof body.platform === 'string' ? body.platform : '';
+  const rawUrl = body && typeof body.url === 'string' ? body.url : '';
+  if (!isSocialPlatformId(platform)) return c.json({ error: 'UNKNOWN_PLATFORM' }, 400);
+  const label = getSocialPlatform(platform)?.label ?? platform;
+
+  const validated = validateSocialUrl(platform, rawUrl);
+  if (!validated.ok) {
+    return c.json(
+      { error: validated.error, message: socialUrlErrorMessage(validated.error, label) },
+      400,
+    );
+  }
+
+  // Same ordering as /users/me/socials: the more specific ALREADY_LINKED wins
+  // over the cap.
+  const { results: existing } = await c.env.DB.prepare(
+    'SELECT platform FROM org_socials WHERE org_id = ?',
+  )
+    .bind(member.orgId)
+    .all();
+  if (existing.some((r) => r.platform === platform)) {
+    return c.json({ error: 'ALREADY_LINKED', message: `${label} has already been linked` }, 409);
+  }
+  if (existing.length >= MAX_ORG_SOCIALS) {
+    return c.json(
+      { error: 'MAX_SOCIALS', message: `An organization can link ${MAX_ORG_SOCIALS} apps.` },
+      409,
+    );
+  }
+
+  // Only a definitive 404/410 blocks the save; see probeSocialUrl.
+  if ((await probeSocialUrl(validated.url)) === 'not_found') {
+    return c.json({ error: 'LINK_NOT_FOUND', message: `${label} link was not found` }, 422);
+  }
+
+  await c.env.DB.prepare('INSERT INTO org_socials (org_id, platform, url) VALUES (?, ?, ?)')
+    .bind(member.orgId, platform, validated.url)
+    .run();
+  return c.json({ social: { platform, url: validated.url } }, 201);
+});
+
+orgRoutes.delete('/:orgId/socials/:platform', async (c) => {
+  const member = await resolveMembership(c);
+  if (!member.ok) return c.json({ error: member.error }, member.status);
+  if (member.role !== 'admin') return c.json({ error: 'FORBIDDEN' }, 403);
+
+  const platform = c.req.param('platform');
+  if (!isSocialPlatformId(platform)) return c.json({ error: 'UNKNOWN_PLATFORM' }, 400);
+
+  await c.env.DB.prepare('DELETE FROM org_socials WHERE org_id = ? AND platform = ?')
+    .bind(member.orgId, platform)
+    .run();
+  // Idempotent, like the user version.
+  return c.json({ removed: true });
+});
+
+orgRoutes.put('/:orgId/contact-email', async (c) => {
+  const member = await resolveMembership(c);
+  if (!member.ok) return c.json({ error: member.error }, member.status);
+  if (member.role !== 'admin') return c.json({ error: 'FORBIDDEN' }, 403);
+
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== 'object' || !('contact_email' in body)) {
+    return c.json({ error: 'INVALID_BODY' }, 400);
+  }
+  const parsed = validateContactEmail((body as { contact_email: unknown }).contact_email);
+  if (!parsed.ok) {
+    return c.json({ error: 'VALIDATION_ERROR', fields: { contact_email: parsed.error } }, 400);
+  }
+
+  await c.env.DB.prepare('UPDATE organizations SET contact_email = ? WHERE id = ?')
+    .bind(parsed.value, member.orgId)
+    .run();
+  return c.json({ org: { id: member.orgId, contact_email: parsed.value } });
+});
+
+orgRoutes.put('/:orgId/members/:userId/title', async (c) => {
+  const member = await resolveMembership(c);
+  if (!member.ok) return c.json({ error: member.error }, member.status);
+  if (member.role !== 'admin') return c.json({ error: 'FORBIDDEN' }, 403);
+
+  const targetId = parseInt(c.req.param('userId'), 10);
+  if (Number.isNaN(targetId)) return c.json({ error: 'INVALID_USER_ID' }, 400);
+
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== 'object' || !('title' in body)) {
+    return c.json({ error: 'INVALID_BODY' }, 400);
+  }
+  const parsed = validateOfficerTitle((body as { title: unknown }).title);
+  if (!parsed.ok)
+    return c.json({ error: 'VALIDATION_ERROR', fields: { title: parsed.error } }, 400);
+
+  const result = await c.env.DB.prepare(
+    'UPDATE org_members SET title = ? WHERE org_id = ? AND user_id = ?',
+  )
+    .bind(parsed.value, member.orgId, targetId)
+    .run();
+  if ((result.meta as { changes?: number }).changes === 0) {
+    return c.json({ error: 'MEMBER_NOT_FOUND' }, 404);
+  }
+  return c.json({ user_id: targetId, title: parsed.value });
 });
 
 // Meeting times (LOOP-319).
@@ -1668,6 +1925,84 @@ orgRoutes.delete('/:orgId/meetings/:meetingId', async (c) => {
 
   if (!(await deleteMeeting(c.env.DB, member.orgId, meetingId))) {
     return c.json({ error: 'MEETING_NOT_FOUND' }, 404);
+  }
+  return c.json({ ok: true });
+});
+
+// Updates posts (LOOP-338).
+//
+//   GET    /orgs/:orgId/posts?limit=&before=   anyone, signed in or not
+//   POST   /orgs/:orgId/posts                  admins and editors
+//   PATCH  /orgs/:orgId/posts/:postId          admins and editors
+//   DELETE /orgs/:orgId/posts/:postId          admins and editors
+//
+// READ IS PUBLIC, unlike meetings: an org's updates are announcements, as
+// public as its events, and the org page they sit on is public. WRITE is the
+// whole management team, not admins only -- posting an update is the same
+// kind of work as managing events, which editors already do.
+//
+// Posting notifies no one yet. Followers hearing about new posts belongs with
+// the rest of org notifications (LOOP-344's new-event fan-out is the model).
+orgRoutes.get('/:orgId/posts', async (c) => {
+  const orgId = parseInt(c.req.param('orgId'), 10);
+  if (Number.isNaN(orgId)) return c.json({ error: 'INVALID_ORG_ID' }, 400);
+
+  const org = await c.env.DB.prepare('SELECT id FROM organizations WHERE id = ?')
+    .bind(orgId)
+    .first();
+  if (!org) return c.json({ error: 'ORG_NOT_FOUND' }, 404);
+
+  const rawLimit = parseInt(c.req.query('limit') ?? '', 10);
+  const limit = Number.isNaN(rawLimit)
+    ? ORG_POSTS_PAGE_SIZE
+    : Math.min(Math.max(rawLimit, 1), ORG_POSTS_MAX_PAGE_SIZE);
+  const rawBefore = c.req.query('before');
+  const beforeId = rawBefore ? parseInt(rawBefore, 10) : null;
+  if (beforeId !== null && Number.isNaN(beforeId)) {
+    return c.json({ error: 'INVALID_CURSOR' }, 400);
+  }
+
+  return c.json(await listOrgPosts(c.env.DB, orgId, { limit, beforeId }));
+});
+
+orgRoutes.post('/:orgId/posts', async (c) => {
+  const member = await resolveMembership(c);
+  if (!member.ok) return c.json({ error: member.error }, member.status);
+
+  const parsed = validateOrgPost(await c.req.json().catch(() => null), true);
+  if (!parsed.ok) return c.json({ error: 'INVALID_POST', errors: parsed.errors }, 400);
+
+  const post = await createOrgPost(c.env.DB, member.orgId, member.userId, {
+    body: parsed.value.body!,
+    pinned: parsed.value.pinned ?? false,
+  });
+  return c.json({ post }, 201);
+});
+
+orgRoutes.patch('/:orgId/posts/:postId', async (c) => {
+  const member = await resolveMembership(c);
+  if (!member.ok) return c.json({ error: member.error }, member.status);
+
+  const postId = parseInt(c.req.param('postId'), 10);
+  if (Number.isNaN(postId)) return c.json({ error: 'INVALID_POST_ID' }, 400);
+
+  const parsed = validateOrgPost(await c.req.json().catch(() => null), false);
+  if (!parsed.ok) return c.json({ error: 'INVALID_POST', errors: parsed.errors }, 400);
+
+  const post = await updateOrgPost(c.env.DB, member.orgId, postId, parsed.value);
+  if (!post) return c.json({ error: 'POST_NOT_FOUND' }, 404);
+  return c.json({ post });
+});
+
+orgRoutes.delete('/:orgId/posts/:postId', async (c) => {
+  const member = await resolveMembership(c);
+  if (!member.ok) return c.json({ error: member.error }, member.status);
+
+  const postId = parseInt(c.req.param('postId'), 10);
+  if (Number.isNaN(postId)) return c.json({ error: 'INVALID_POST_ID' }, 400);
+
+  if (!(await deleteOrgPost(c.env.DB, member.orgId, postId))) {
+    return c.json({ error: 'POST_NOT_FOUND' }, 404);
   }
   return c.json({ ok: true });
 });

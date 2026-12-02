@@ -59,6 +59,10 @@ export interface ThemeColors {
   scrim: string;
   /** The band behind the avatar at the top of a profile (LOOP-312). Fill only. */
   cover: string;
+  /** Light-orange chip / date-tile fill from the org redesign. */
+  brandTint: string;
+  /** The salmon band behind an org's picture. Fill only. */
+  orgCover: string;
 }
 
 export const LIGHT_COLORS: ThemeColors = {
@@ -74,7 +78,7 @@ export const LIGHT_COLORS: ThemeColors = {
   segmentTrack: '#E8E3DC',
   borderSoft: '#E8E3DC',
   brand: '#9D4B06',
-  accent: '#A84B00',
+  accent: '#9D4B06',
   brandSoft: '#FFF5E5',
   destructive: '#B30404',
   destructiveFill: '#B30404',
@@ -83,6 +87,8 @@ export const LIGHT_COLORS: ThemeColors = {
   infoFill: '#1A73B5',
   scrim: 'rgba(9, 9, 11, 0.5)',
   cover: '#F1B387',
+  brandTint: '#F6E9DB',
+  orgCover: '#F3977F',
 };
 
 export const DARK_COLORS: ThemeColors = {
@@ -98,7 +104,7 @@ export const DARK_COLORS: ThemeColors = {
   segmentTrack: '#262B33',
   borderSoft: '#333942',
   brand: '#BD5500',
-  accent: '#F0975C',
+  accent: '#F27D24',
   brandSoft: '#3A2612',
   destructive: '#FF6B63',
   // Lightened far less than `destructive`, and for the opposite reason: this is
@@ -113,6 +119,8 @@ export const DARK_COLORS: ThemeColors = {
   // the modal from what's behind it.
   scrim: 'rgba(0, 0, 0, 0.7)',
   cover: '#5C361C',
+  brandTint: '#482E18',
+  orgCover: '#6E3426',
 };
 
 /**
