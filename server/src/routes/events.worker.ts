@@ -19,6 +19,8 @@ import {
 } from '../lib/images';
 import { getAuthUser, getUserId } from '../lib/utils';
 import { isCronAuthorized } from '../lib/cronAuth';
+import { notifyFollowersOfNewEvent } from '../lib/orgFollowerNotifications';
+import { notifyHeadcountMilestone } from '../lib/orgHeadcountNotifications';
 import { isNonPhysicalLocation, resolveBuilding } from '../lib/utBuildings';
 import { getManualScraper, SCRAPERS } from '../scrapers/registry';
 import type { Env } from '../worker';
@@ -1046,6 +1048,21 @@ eventRoutes.post('/create', async (c) => {
     }
   }
 
+  // Tell the org's followers (LOOP-344). Only when posting as an org -- a
+  // personal post has no followers in this sense -- and only here, on create:
+  // an edit is LOOP-320's change notification, not a new post.
+  //
+  // Awaited, but it can never fail the request. The event is already written;
+  // a 500 now would tell the poster their post failed, they would post it
+  // again, and the followers who did get notified would get it twice.
+  if (hostOrg) {
+    try {
+      await notifyFollowersOfNewEvent(c.env.DB, eventId);
+    } catch (err) {
+      console.error(`[events] follower notifications failed for event ${eventId}:`, err);
+    }
+  }
+
   const event = await getCreatedEvent(c.env.DB, eventId);
   return c.json({ event }, 201);
 });
@@ -1858,6 +1875,16 @@ eventRoutes.post('/:id/rsvp', async (c) => {
     await c.env.DB.prepare(`UPDATE events SET rsvp_count = rsvp_count + 1 WHERE id = ?`)
       .bind(eventId)
       .run();
+
+    // Headcount milestones for the hosting org's officers (LOOP-345). Here,
+    // where rsvp_count was just raised, and only when it was -- a repeat RSVP
+    // changes nothing an officer needs to hear. Never fails the RSVP: the
+    // RSVP is already recorded, and a 500 would make the app show it as not.
+    try {
+      await notifyHeadcountMilestone(c.env.DB, eventId);
+    } catch (err) {
+      console.error(`[events] headcount notification failed for event ${eventId}:`, err);
+    }
   }
 
   return c.json({ ok: true });
