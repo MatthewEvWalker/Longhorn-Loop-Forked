@@ -18,7 +18,6 @@
 
 import { Hono } from 'hono';
 import {
-  bucketsForFilter,
   isProfileEventFilter,
   isPublicProfileTab,
   PROFILE_EVENT_FILTERS,
@@ -63,7 +62,9 @@ import {
 } from '../lib/orgMeetings';
 import { MAX_MEETINGS_PER_ORG, validateMeeting } from '../../../shared/orgMeetings';
 import { SQL_NOW_ISO } from '../lib/eventDatetime';
+import { profileEventFilterClause } from '../lib/profileEventFilter';
 import { createOrgPost, deleteOrgPost, listOrgPosts, updateOrgPost } from '../lib/orgPosts';
+import { notifyFollowersOfNewPost } from '../lib/orgFollowerNotifications';
 import {
   ORG_POSTS_MAX_PAGE_SIZE,
   ORG_POSTS_PAGE_SIZE,
@@ -1395,16 +1396,10 @@ orgRoutes.get('/:orgId/events', async (c) => {
     binds.push(`%${escaped}%`, `%${escaped}%`, `%${escaped}%`);
   }
 
-  const buckets = bucketsForFilter(rawFilter);
-  let bucketClause = '';
-  if (buckets.length > 0) {
-    bucketClause = ` AND EXISTS (
-                       SELECT 1 FROM event_tags t
-                       WHERE t.event_id = e.id
-                         AND t.bucket_id IN (${buckets.map(() => '?').join(', ')})
-                     )`;
-    binds.push(...buckets);
-  }
+  // Chip filter: the creator's event_type when set, interest-bucket tags
+  // otherwise. Shared with the other chip row so the two can't drift (LOOP-274).
+  const category = profileEventFilterClause(rawFilter);
+  binds.push(...category.params);
 
   // A-Z is a flat ordering on purpose: the client still splits the result into
   // Upcoming and Past, so each section reads alphabetically. Sorting upcoming
@@ -1427,6 +1422,10 @@ orgRoutes.get('/:orgId/events', async (c) => {
             -- The edit overlay prefills from this row (LOOP-282); without it
             -- the RSVP field opens blank on an event that has a link.
             e.rsvp_url,
+            -- The creator's wizard answer (LOOP-274). Named explicitly because
+            -- this SELECT lists its columns; the profile's SELECT e.* gets it
+            -- for free.
+            e.event_type,
             e.view_count, e.rsvp_count, e.save_count,
             CASE WHEN ${PAST_EVENT_CONDITION} THEN 1 ELSE 0 END AS is_past,
             -- The bucket the edit overlay's tag picker should open on. A
@@ -1445,7 +1444,7 @@ orgRoutes.get('/:orgId/events', async (c) => {
       WHERE e.host_organization_id = ?
         AND e.is_archived = 0
         ${searchClause}
-        ${bucketClause}
+        ${category.sql}
       ORDER BY ${orderBy}
       LIMIT 100`,
   )
@@ -1673,11 +1672,13 @@ orgRoutes.get('/:orgId/profile', async (c) => {
     .bind(orgId)
     .first();
 
+  // muted_at rides on the same row (LOOP-339), so the sheet's Mute row knows
+  // its state without a second query.
   const isFollowing = await c.env.DB.prepare(
-    'SELECT 1 FROM org_followers WHERE org_id = ? AND user_id = ?',
+    'SELECT muted_at FROM org_followers WHERE org_id = ? AND user_id = ?',
   )
     .bind(orgId, viewerId)
-    .first();
+    .first<{ muted_at: string | null }>();
 
   // Members get a "Manage" affordance instead of being sent round to Settings
   // to find the console. Deliberately not a permission — the console re-checks
@@ -1729,6 +1730,8 @@ orgRoutes.get('/:orgId/profile', async (c) => {
       title: (l.title as string | null) ?? null,
     })),
     is_following: !!isFollowing,
+    // Only ever true while following: the mute lives on the follow row.
+    is_muted: !!isFollowing?.muted_at,
     is_member: !!membership,
     role: (membership?.role as string) ?? null,
   });
@@ -1941,8 +1944,8 @@ orgRoutes.delete('/:orgId/meetings/:meetingId', async (c) => {
 // whole management team, not admins only -- posting an update is the same
 // kind of work as managing events, which editors already do.
 //
-// Posting notifies no one yet. Followers hearing about new posts belongs with
-// the rest of org notifications (LOOP-344's new-event fan-out is the model).
+// Creating a post notifies the org's followers (lib/orgFollowerNotifications,
+// the fan-out LOOP-344 built for new events). Pin, unpin and edit do not.
 orgRoutes.get('/:orgId/posts', async (c) => {
   const orgId = parseInt(c.req.param('orgId'), 10);
   if (Number.isNaN(orgId)) return c.json({ error: 'INVALID_ORG_ID' }, 400);
@@ -1976,6 +1979,17 @@ orgRoutes.post('/:orgId/posts', async (c) => {
     body: parsed.value.body!,
     pinned: parsed.value.pinned ?? false,
   });
+
+  // Awaited but never allowed to fail the request, for the reason the event
+  // create handler gives: the post is already written, and a 500 here would
+  // make the officer post it again and double-notify whoever did hear.
+  if (post) {
+    try {
+      await notifyFollowersOfNewPost(c.env.DB, post, member.userId);
+    } catch (err) {
+      console.error(`[orgs] follower notifications failed for post ${post.id}:`, err);
+    }
+  }
   return c.json({ post }, 201);
 });
 
@@ -2165,4 +2179,45 @@ orgRoutes.delete('/:orgId/follow', async (c) => {
     .run();
 
   return c.json({ following: false });
+});
+
+// PUT /orgs/:orgId/mute  { muted: boolean } -- "Mute updates" (LOOP-339).
+//
+// "Stop notifications, keep following": sets org_followers.muted_at, which
+// lib/orgFollowerNotifications reads to skip this follower for every
+// org-follower notification. The follow itself, and everything that reads it
+// (the Orgs tab's Your Orgs, follower counts, feed signals), is untouched.
+//
+// FOLLOWERS ONLY. There is nothing to mute without a follow -- no follow, no
+// notifications -- so a mute from a non-follower is 409 NOT_FOLLOWING rather
+// than a row created on their behalf. That also means a mute can't outlive the
+// follow: unfollowing deletes the row, and following again starts unmuted.
+//
+// Idempotent: muting a muted org keeps the original muted_at.
+orgRoutes.put('/:orgId/mute', async (c) => {
+  const auth = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
+  if (!auth) return c.json({ error: 'UNAUTHORIZED' }, 401);
+
+  const userId = await getUserId(c.env.DB, auth.email);
+  if (!userId) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+
+  const orgId = parseInt(c.req.param('orgId'), 10);
+  if (Number.isNaN(orgId)) return c.json({ error: 'INVALID_ORG_ID' }, 400);
+
+  const body = await c.req.json().catch(() => null);
+  const muted = body && typeof body === 'object' ? (body as { muted?: unknown }).muted : undefined;
+  if (typeof muted !== 'boolean') return c.json({ error: 'INVALID_BODY' }, 400);
+
+  const result = await c.env.DB.prepare(
+    `UPDATE org_followers
+        SET muted_at = ${muted ? `COALESCE(muted_at, ${SQL_NOW_ISO})` : 'NULL'}
+      WHERE org_id = ? AND user_id = ?`,
+  )
+    .bind(orgId, userId)
+    .run();
+  if ((result.meta as { changes?: number }).changes === 0) {
+    return c.json({ error: 'NOT_FOLLOWING' }, 409);
+  }
+
+  return c.json({ muted });
 });
