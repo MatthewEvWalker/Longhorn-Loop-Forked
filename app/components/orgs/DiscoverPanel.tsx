@@ -35,6 +35,7 @@ import OrgResultRow, {
 } from '@/app/components/explore/OrgResultRow';
 import { Chip, OrgLogo, SectionHeading } from '@/app/components/orgs/OrgsUi';
 import { api } from '@/app/lib/api';
+import { useElevation } from '@/app/lib/elevation';
 import { org as orgKeys } from '@/app/lib/queryKeys';
 import { useDebounced } from '@/app/lib/useDebounced';
 import { useOrgFollow } from '@/app/lib/useOrgFollow';
@@ -45,6 +46,7 @@ import CreativeArtsArt from '@/assets/images/org-categories/creative-arts.svg';
 import TechnologyArt from '@/assets/images/org-categories/technology.svg';
 import { TrendUpIcon } from '@/assets/icons/LhlOrgsIcons';
 import LhlSearchIcon from '@/assets/icons/LhlSearchIcon';
+import FollowCheckIcon from '@/assets/images/check-selected.svg';
 import VerifiedIcon from '@/assets/images/verified.svg';
 import { ORG_CATEGORIES, ORG_SEARCH_MIN_QUERY, type OrgCategory } from '@/shared/orgRegistration';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
@@ -75,6 +77,7 @@ const CATEGORY_LABEL: Record<OrgCategory, string> = {
 };
 
 function TrendingCard({ org, token }: { org: DiscoverOrg; token: string | null }) {
+  const elevation = useElevation();
   const router = useRouter();
   const colors = useThemeColors();
   const [following, setFollowing] = useState(!!org.is_following);
@@ -87,8 +90,12 @@ function TrendingCard({ org, token }: { org: DiscoverOrg; token: string | null }
   // The Follow pill is a SIBLING of the card's Pressable, laid over it, not a
   // child: a button inside a button is invalid HTML on web (React warns, and
   // some browsers swallow the inner tap) and ambiguous to screen readers.
+  // Featured: Discover's one hero, the counterpart of My Orgs' Up next card.
   return (
-    <View className="overflow-hidden rounded-[10px] border border-lhlBorderSoft bg-lhlSurface">
+    <View
+      className="overflow-hidden rounded-[10px] border border-lhlBorderSoft bg-lhlSurfaceRaised"
+      style={elevation.featured}
+    >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${org.name}, trending this week`}
@@ -146,14 +153,14 @@ function TrendingCard({ org, token }: { org: DiscoverOrg; token: string | null }
         accessibilityState={{ selected: following, busy: follow.isPending }}
         disabled={follow.isPending}
         onPress={() => follow.mutate(!following)}
-        className={`absolute right-[10px] top-[74px] h-[24px] items-center justify-center rounded-[6px] px-[12px] ${
-          following ? 'border border-lhlDivider bg-lhlSurface' : 'bg-lhlBurntOrange'
+        // Same two states as every Follow button: brand fill, then the
+        // "Following" chip (tint, brand border, accent label, check).
+        className={`absolute right-[10px] top-[74px] h-[24px] flex-row items-center justify-center gap-[4px] rounded-[6px] px-[12px] ${
+          following ? 'border border-lhlBurntOrange bg-lhlBrandTint' : 'bg-lhlBurntOrange'
         }`}
       >
-        <Text
-          style={TYPE.button}
-          className={following ? 'text-lhlSecondaryTextGrey' : 'text-white'}
-        >
+        {following ? <FollowCheckIcon width={10} height={8} color={colors.accent} /> : null}
+        <Text style={TYPE.button} className={following ? 'text-lhlAccent' : 'text-white'}>
           {following ? 'Following' : 'Follow'}
         </Text>
       </Pressable>
@@ -205,7 +212,8 @@ function CategoryArt({ category, label }: { category: OrgCategory; label: string
 
 // The frame's Interest Card: a 50pt white card with a soft shadow, the art on
 // the left, the name over a grey count. No border; the shadow separates it from
-// the page as on Home's compact rows.
+// the page as on Home's compact rows. The frame's "Card Drop Shadow" (0 1 4 at
+// 10%) is now the app-wide elevation.card, so it matches every other card.
 function CategoryTile({
   category,
   label,
@@ -218,30 +226,28 @@ function CategoryTile({
   count?: number;
   onPress: () => void;
 }) {
+  const elevation = useElevation();
   const colors = useThemeColors();
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`Browse ${label} orgs`}
       onPress={onPress}
-      style={{
-        flex: 1,
-        // minHeight, not height: name + count at Roboto's default line height is
-        // ~52pt with the padding, a hair over the frame's 50.
-        minHeight: 50,
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 10,
-        padding: 10,
-        borderRadius: 16,
-        backgroundColor: colors.surface,
-        // Figma "Card Drop Shadow": 0 1 4 at 10% black.
-        shadowColor: '#000', // theme-exempt: a shadow is black in both themes
-        shadowOpacity: 0.1,
-        shadowRadius: 4,
-        shadowOffset: { width: 0, height: 1 },
-        elevation: 1,
-      }}
+      style={[
+        elevation.card,
+        {
+          flex: 1,
+          // minHeight, not height: name + count at Roboto's default line height is
+          // ~52pt with the padding, a hair over the frame's 50.
+          minHeight: 50,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 10,
+          padding: 10,
+          borderRadius: 16,
+          backgroundColor: colors.surface,
+        },
+      ]}
     >
       <CategoryArt category={category} label={label} />
       <View style={{ flexShrink: 1, gap: 2 }}>
