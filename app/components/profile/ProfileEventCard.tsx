@@ -1,3 +1,4 @@
+import * as haptics from '@/app/lib/haptics';
 import EventFlyerPlaceholder from '@/app/components/EventFlyerPlaceholder';
 // Event card for the two-column "My Events" grid on the profile
 // (Figma "Profile Main" frame).
@@ -88,7 +89,7 @@ function CornerButton({
         position: 'absolute',
         right: 8,
         top: 8,
-        height: 26,
+        minHeight: 26,
         width: 26,
         alignItems: 'center',
         justifyContent: 'center',
@@ -124,25 +125,36 @@ export default function ProfileEventCard({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={event.title}
-      onPress={() => router.push(`/event/${event.id}`)}
+      onPress={() => {
+        haptics.tap();
+        router.push(`/event/${event.id}`);
+      }}
       // Half the row minus the gap. Set here rather than by the parent so the
       // card is self-contained wherever the grid is reused. 12 between rows and
       // the 20 radius are the LOOP-312 profile spec; the contents are unchanged.
       className="mb-[12px] w-[48%] overflow-hidden rounded-[20px] border border-lhlMutedBorder bg-lhlSurface"
       style={elevation.card}
     >
+      {/* A fixed h-[150px], not min-h: the contained poster below sizes itself
+          with height: '100%', which needs a definite parent height. Under
+          min-h it can resolve to 0 and leave only the blurred fill. This box
+          holds no text, so the large-text min-height pass doesn't apply. */}
       <View className="h-[150px] w-full bg-lhlPlaceholderGrey">
         {event.image_url ? (
           <>
             {/* Blurred fill behind a contained poster, matching EventCard, so
                 portrait flyers don't get cropped or letterboxed onto grey. */}
             <Image
+              accessible={false}
+              importantForAccessibility="no"
               source={{ uri: event.image_url }}
               style={{ position: 'absolute', width: '100%', height: '100%', opacity: 0.55 }}
               blurRadius={18}
               resizeMode="cover"
             />
             <Image
+              accessible={false}
+              importantForAccessibility="no"
               source={{ uri: event.image_url }}
               style={{ width: '100%', height: '100%' }}
               resizeMode="contain"

@@ -77,6 +77,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Path } from 'react-native-svg';
 import { useThemeColors } from '@/app/lib/themeColors';
 import { useTabBarOverlap } from '@/app/lib/glassTabBar';
+import * as haptics from '@/app/lib/haptics';
 
 interface MeResponse {
   user: {
@@ -292,6 +293,9 @@ export default function ProfileScreen() {
   const [pullRefreshing, setPullRefreshing] = useState(false);
 
   const onRefresh = React.useCallback(() => {
+    // The pull has crossed the threshold and a refresh is starting: the one
+    // moment in a pull-to-refresh that is a discrete event worth feeling.
+    haptics.tap();
     setPullRefreshing(true);
     Promise.allSettled([profileQuery.refetch(), eventsQuery.refetch()]).finally(() =>
       setPullRefreshing(false),
@@ -398,7 +402,10 @@ export default function ProfileScreen() {
                 <CoverIconButton
                   accessibilityLabel="Settings"
                   accessibilityState={{ expanded: menuOpen }}
-                  onPress={() => setMenuOpen(true)}
+                  onPress={() => {
+                    haptics.tap();
+                    setMenuOpen(true);
+                  }}
                 >
                   <LhlGearIcon size={20} color={colors.ink} />
                 </CoverIconButton>
@@ -408,6 +415,7 @@ export default function ProfileScreen() {
             {/* --- Identity block (289 wide in the frame) --- */}
             <View className="w-[289px] max-w-full items-center self-center">
               <Text
+                accessibilityRole="header"
                 numberOfLines={1}
                 className="font-roboto-bold mt-[8px] text-[20px] leading-[23px] text-lhlInk"
               >
@@ -518,6 +526,7 @@ export default function ProfileScreen() {
                   value={searchInput}
                   onChangeText={setSearchInput}
                   placeholder="Search events..."
+                  onFocus={haptics.tap}
                   autoCapitalize="none"
                   autoCorrect={false}
                   borderRadius={8}
@@ -539,7 +548,10 @@ export default function ProfileScreen() {
                         key={key}
                         accessibilityRole="button"
                         accessibilityState={{ selected: isActive }}
-                        onPress={() => setFilter(key)}
+                        onPress={() => {
+                          haptics.select();
+                          setFilter(key);
+                        }}
                         hitSlop={hitSlopFor(CHIP_HEIGHT)}
                         className={`justify-center rounded-full px-[10px] ${
                           isActive
@@ -563,7 +575,10 @@ export default function ProfileScreen() {
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={sortRecent ? 'Sort by date' : 'Sort by recently added'}
-                  onPress={() => setSortRecent((v) => !v)}
+                  onPress={() => {
+                    haptics.select();
+                    setSortRecent((v) => !v);
+                  }}
                   hitSlop={hitSlopFor(CHIP_HEIGHT)}
                   className="flex-row items-center gap-[4px] rounded-full bg-lhlSegmentTrack px-[9px]"
                   style={{ height: CHIP_HEIGHT }}

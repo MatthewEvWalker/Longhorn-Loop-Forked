@@ -1,3 +1,4 @@
+import * as haptics from '@/app/lib/haptics';
 import { useThemeColors } from '@/app/lib/themeColors';
 import { IconProps } from 'phosphor-react-native';
 import React from 'react';
@@ -10,6 +11,13 @@ interface PrimaryButtonProps extends PressableProps {
   leftIcon?: React.ReactElement<IconProps>;
   rightIcon?: React.ReactElement<IconProps>;
   isLoading?: boolean;
+  /**
+   * How the UNFILLED button looks. 'ink' (default) is the long-standing heavy
+   * outline every existing screen uses. 'muted' is Login v2's disabled look
+   * (LOOP-400): the soft lhlDivider edge and a muted label, so a button that
+   * can't be pressed yet doesn't read as a live secondary action.
+   */
+  unfilledTone?: 'ink' | 'muted';
 }
 
 export default function PrimaryButton({
@@ -19,29 +27,54 @@ export default function PrimaryButton({
   leftIcon,
   rightIcon,
   isLoading = false,
+  unfilledTone = 'ink',
   disabled,
+  onPress,
   ...props
 }: PrimaryButtonProps) {
   const colors = useThemeColors();
 
   // Unfilled is still a primary action, so it takes the heavier lhlInk outline
   // rather than the lighter control border.
-  const borderColorClass = isFilled ? 'border-lhlBurntOrange' : 'border-lhlInk';
+  const muted = !isFilled && unfilledTone === 'muted';
+  const borderColorClass = isFilled
+    ? 'border-lhlBurntOrange'
+    : muted
+      ? 'border-lhlDivider'
+      : 'border-lhlInk';
 
   const backgroundColorClass = isFilled ? 'bg-lhlBurntOrange' : 'bg-lhlSurface';
 
-  const textColorClass = isFilled ? 'text-white' : 'text-lhlSecondaryTextGrey';
+  const textColorClass = isFilled
+    ? 'text-white'
+    : muted
+      ? 'text-lhlMutedText'
+      : 'text-lhlSecondaryTextGrey';
 
   // White on a filled brand button in both themes; otherwise the same token
   // the label uses, so the icon and the text can never disagree.
-  const iconColorClass = isFilled ? '#FFFFFF' : colors.inkSecondary;
+  const iconColorClass = isFilled ? '#FFFFFF' : muted ? colors.inkMuted : colors.inkSecondary;
 
   const displayedText = isLoading ? loadingLabel || label : label;
 
   return (
     <Pressable
-      className={`flex-row items-center justify-center gap-x-2 h-[55px] border rounded-lg px-2 relative ${borderColorClass} ${backgroundColorClass}`}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: !!disabled || !!isLoading, busy: !!isLoading }}
+      className={`flex-row items-center justify-center gap-x-2 min-h-[55px] border rounded-lg px-2 relative ${borderColorClass} ${backgroundColorClass}`}
       disabled={disabled || isLoading}
+      // Every primary action gets the same light tick, so screens built on this
+      // button (the create wizard's Continue / Back / Post among them) don't each
+      // have to remember it. Pulled out of `...props` so the wrapper isn't
+      // overwritten by the spread.
+      onPress={
+        onPress
+          ? (e) => {
+              haptics.tap();
+              onPress(e);
+            }
+          : undefined
+      }
       {...props}
     >
       <View className="flex-row items-center justify-center gap-x-2">

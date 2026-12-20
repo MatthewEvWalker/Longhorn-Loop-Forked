@@ -7,6 +7,7 @@
 // card's. EventCard (the older uniform card) is still what Explore, View All and
 // Profile use; only Home moved to these.
 
+import * as haptics from '@/app/lib/haptics';
 import type { ApiEvent } from '@/app/components/EventCard';
 import EventFlyerPlaceholder from '@/app/components/EventFlyerPlaceholder';
 import CaptionScrim from '@/app/components/home/CaptionScrim';
@@ -78,7 +79,10 @@ export default function FlyerCard({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={when ? `${item.title}, ${when}` : item.title}
-      onPress={() => router.push(eventHref(item.id, viewSource))}
+      onPress={() => {
+        haptics.tap();
+        router.push(eventHref(item.id, viewSource));
+      }}
       style={{
         width,
         height: Math.round(width * FLYER_CARD_ASPECT),
@@ -89,6 +93,8 @@ export default function FlyerCard({
     >
       {flyerUri && flyerUri !== failedFlyerUri ? (
         <Image
+          accessible={false}
+          importantForAccessibility="no"
           source={{ uri: flyerUri }}
           style={StyleSheet.absoluteFill}
           resizeMode="cover"

@@ -12,6 +12,7 @@
 // Which three events, and in what order (slot 0 is the tall card), is the
 // caller's decision — the "weekly top" ranking is still open (LOOP-273).
 
+import * as haptics from '@/app/lib/haptics';
 import type { ApiEvent } from '@/app/components/EventCard';
 import EventFlyerPlaceholder from '@/app/components/EventFlyerPlaceholder';
 import CaptionScrim from '@/app/components/home/CaptionScrim';
@@ -22,6 +23,8 @@ import { useRouter } from 'expo-router';
 import { eventHref } from '@/app/lib/signals';
 import React, { useMemo } from 'react';
 import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import { MOTION } from '@/app/lib/motion';
+import Animated, { FadeIn } from 'react-native-reanimated';
 
 // Whole block height, and the gap between slots. The right-hand cards are each
 // half of the height minus one gap.
@@ -51,11 +54,16 @@ function SpotlightCard({ event, large }: { event: ApiEvent; large: boolean }) {
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={when ? `${event.title}, ${when}` : event.title}
-      onPress={() => router.push(eventHref(event.id, 'home_spotlight'))}
+      onPress={() => {
+        haptics.tap();
+        router.push(eventHref(event.id, 'home_spotlight'));
+      }}
       style={styles.card}
     >
       {event.image_url ? (
         <Image
+          accessible={false}
+          importantForAccessibility="no"
           source={{ uri: event.image_url }}
           style={StyleSheet.absoluteFill}
           resizeMode="cover"
@@ -92,7 +100,7 @@ export default function SpotlightMosaic({ events }: { events: ApiEvent[] }) {
   const [tall, topRight, bottomRight] = events;
 
   return (
-    <View style={styles.mosaic}>
+    <Animated.View style={styles.mosaic} entering={FadeIn.duration(MOTION.slow)}>
       {/* Slightly wider than the right column, as in the design (~52 / 48). */}
       <View style={{ flex: 1.1 }}>
         <SpotlightCard event={tall} large />
@@ -101,7 +109,7 @@ export default function SpotlightMosaic({ events }: { events: ApiEvent[] }) {
         <SpotlightCard event={topRight} large={false} />
         <SpotlightCard event={bottomRight} large={false} />
       </View>
-    </View>
+    </Animated.View>
   );
 }
 

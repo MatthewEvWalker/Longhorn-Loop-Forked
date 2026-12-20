@@ -6,6 +6,7 @@
 // of one repeated large card reads as "a wall of squares" (tester feedback), and
 // alternating in a row of these breaks it up.
 
+import * as haptics from '@/app/lib/haptics';
 import type { ApiEvent } from '@/app/components/EventCard';
 import EventFlyerPlaceholder from '@/app/components/EventFlyerPlaceholder';
 import BookmarkGlyph from '@/app/components/icons/BookmarkGlyph';
@@ -42,7 +43,10 @@ export default function CompactEventRow({ item, isSaved, onToggleSave }: Compact
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={item.title}
-      onPress={() => router.push(`/event/${item.id}`)}
+      onPress={() => {
+        haptics.tap();
+        router.push(`/event/${item.id}`);
+      }}
       style={{
         flexDirection: 'row',
         alignItems: 'center',
@@ -64,6 +68,8 @@ export default function CompactEventRow({ item, isSaved, onToggleSave }: Compact
       >
         {item.image_url ? (
           <Image
+            accessible={false}
+            importantForAccessibility="no"
             source={{ uri: item.image_url }}
             style={{ width: '100%', height: '100%' }}
             resizeMode="cover"
