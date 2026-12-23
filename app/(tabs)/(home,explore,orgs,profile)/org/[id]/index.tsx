@@ -58,6 +58,7 @@
 // endpoint returns its own role / can_manage, and the server re-checks every
 // mutation, so hiding a button is presentation only.
 
+import IconButton from '@/app/components/buttons/IconButton';
 import EditOrgProfileModal from '@/app/components/org/EditOrgProfileModal';
 import OrgEventsTab from '@/app/components/org/OrgEventsTab';
 import { isOrgEventTab, type OrgEventTab } from '@/shared/eventStatus';
@@ -67,6 +68,7 @@ import OrgConsolePeopleTab, {
   type PeopleSegment,
 } from '@/app/components/org/console/OrgConsolePeopleTab';
 import OrgFilesTab from '@/app/components/org/console/OrgFilesTab';
+import { ConsoleTabRow } from '@/app/components/org/console/ConsoleUi';
 import OrgInsightsTab from '@/app/components/org/console/OrgInsightsTab';
 import OrgPointsTab from '@/app/components/org/console/OrgPointsTab';
 import OrgOverviewTab, {
@@ -77,6 +79,7 @@ import { ApiError, api } from '@/app/lib/api';
 import { useElevation } from '@/app/lib/elevation';
 import { useTabBarOverlap } from '@/app/lib/glassTabBar';
 import { org as orgKeys } from '@/app/lib/queryKeys';
+import { CONTROL_HEIGHT, hitSlopFor } from '@/app/lib/sizing';
 import { useThemeColors } from '@/app/lib/themeColors';
 import { PeopleIcon } from '@/assets/icons/LhlOrgIcons';
 import ArrowBackIcon from '@/assets/images/arrow-back.svg';
@@ -86,7 +89,7 @@ import EyeIcon from '@/assets/images/eye.svg';
 import MegaphoneLineIcon from '@/assets/images/megaphone-line.svg';
 import PencilIcon from '@/assets/images/pencil.svg';
 import VerifiedIcon from '@/assets/images/verified.svg';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -209,13 +212,15 @@ function BackOnlyScreen({ message }: { message: string }) {
   return (
     <SafeAreaView className="flex-1 bg-lhlBackgroundColor" edges={['top']}>
       <View className="px-[20px] py-[12px]">
-        <Pressable
-          accessibilityRole="button"
+        {/* 44 box (app/lib/sizing.ts); -my keeps the bar its old height. */}
+        <IconButton
           accessibilityLabel="Back"
           onPress={() => router.back()}
+          align="start"
+          className="-my-[11px]"
         >
           <ArrowLeftIcon width={22} height={22} color={colors.ink} />
-        </Pressable>
+        </IconButton>
       </View>
       <View className="flex-1 items-center justify-center px-[30px]">
         <Text className="font-roboto text-center text-[14px] text-lhlSecondaryTextGrey">
@@ -238,6 +243,7 @@ export default function OrgConsoleScreen() {
   }>();
   const orgId = Number(params.id);
   const router = useRouter();
+  const queryClient = useQueryClient();
   const { data: onboarding } = useOnboarding();
   const token = onboarding.token || null;
 
@@ -302,6 +308,32 @@ export default function OrgConsoleScreen() {
     const next = resolveTab(params.tab);
     if (next !== tabRef.current) commitTab(next, { scroll: true, writeParam: false });
   }, [params.tab, commitTab]);
+
+  // The same for `?segment=`. A join-request notification tapped while this
+  // console is already open in the tab's stack REUSES the screen (StackRouter
+  // matches it by name) with new params, and the tab effect above stays quiet
+  // when the tab is unchanged — so an officer left on People > Officers never
+  // saw the request. Segment changes made here are written back to the param
+  // (setSegmentParam below), so a later link to the SAME segment still counts
+  // as a change. The first run is the mount, which useState already seeded.
+  const segmentSynced = useRef(false);
+  useEffect(() => {
+    if (!segmentSynced.current) {
+      segmentSynced.current = true;
+      return;
+    }
+    const segmentTab = resolveTab(params.tab ?? tabRef.current);
+    if (segmentTab === 'people' && isPeopleSegment(params.segment)) {
+      setPeopleSegment(params.segment);
+      // A reused Requests list would otherwise show its cached answer
+      // (OrgJoinRequestsSection note 5).
+      if (params.segment === 'requests') {
+        queryClient.invalidateQueries({ queryKey: orgKeys.joinRequestsAll(orgId) });
+      }
+    } else if (segmentTab === 'events' && isOrgEventTab(params.segment)) {
+      setEventSegment(params.segment);
+    }
+  }, [params.segment, params.tab, orgId, queryClient]);
 
   // contentOffset is only the pager's STARTING page. It used to be
   // `TABS.indexOf(tab) * pageWidth`, so every tab change re-sent it, and
@@ -391,6 +423,14 @@ export default function OrgConsoleScreen() {
   const navigate = (destination: OverviewDestination) => {
     if (destination.tab === 'people' && destination.segment) {
       setPeopleSegment(destination.segment);
+      router.setParams({ segment: destination.segment });
+      // The Overview row counts requests from /overview; the Requests list is
+      // its own cache entry. If the Requests segment is already showing,
+      // nothing remounts it, so refetch here or the row's "1 join request"
+      // lands on a stale "No pending requests" (OrgJoinRequestsSection note 5).
+      if (destination.segment === 'requests') {
+        queryClient.invalidateQueries({ queryKey: orgKeys.joinRequestsAll(orgId) });
+      }
     }
     // "Insights ready" opens Insights on that event (LOOP-381).
     if (destination.tab === 'insights' && destination.eventId) {
@@ -417,14 +457,18 @@ export default function OrgConsoleScreen() {
                   {/* Admin-only, the same modal as the description's pill;
                       PATCH /orgs/:orgId re-checks the role either way. */}
                   {isAdmin ? (
+                    // The 22pt badge drawn where it was, inside a 44 box pinned to
+                    // the avatar's corner (app/lib/sizing.ts); inside the 60pt
+                    // avatar so Android gets the whole target.
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="Edit organization picture and description"
-                      hitSlop={8}
                       onPress={() => setEditingProfile(true)}
-                      className="absolute bottom-0 right-0 h-[22px] w-[22px] items-center justify-center rounded-full border-2 border-lhlBackgroundColor bg-lhlBurntOrange"
+                      className="absolute bottom-0 right-0 h-tap w-tap items-end justify-end"
                     >
-                      <PencilIcon width={11} height={11} color="#FFFFFF" />
+                      <View className="h-[22px] w-[22px] items-center justify-center rounded-full border-2 border-lhlBackgroundColor bg-lhlBurntOrange">
+                        <PencilIcon width={11} height={11} color="#FFFFFF" />
+                      </View>
                     </Pressable>
                   ) : null}
                 </View>
@@ -456,10 +500,10 @@ export default function OrgConsoleScreen() {
                     onPress={() => setEditingProfile(true)}
                     accessibilityRole="button"
                     accessibilityLabel="Edit organization profile"
-                    hitSlop={8}
-                    className="mt-[8px] self-start rounded-full border border-lhlMutedBorder bg-lhlSurface px-[14px] py-[6px]"
+                    hitSlop={hitSlopFor(CONTROL_HEIGHT.compact)}
+                    className="mt-[8px] min-h-control-sm justify-center self-start rounded-full border border-lhlMutedBorder bg-lhlSurface px-[14px]"
                   >
-                    <Text className="font-roboto-medium text-[12px] text-lhlInk">
+                    <Text className="font-roboto-medium text-control text-lhlInk">
                       {org?.bio ? 'Edit Profile' : 'Add a description'}
                     </Text>
                   </Pressable>
@@ -494,7 +538,10 @@ export default function OrgConsoleScreen() {
             orgId={orgId}
             token={token}
             segment={eventSegment}
-            onSegmentChange={setEventSegment}
+            onSegmentChange={(next) => {
+              setEventSegment(next);
+              router.setParams({ segment: next });
+            }}
             onOpenInsights={(eventId) => {
               setInsightsFilter(eventId);
               selectTab('insights');
@@ -508,7 +555,10 @@ export default function OrgConsoleScreen() {
             orgName={org?.name ?? ''}
             token={token}
             segment={peopleSegment}
-            onSegmentChange={setPeopleSegment}
+            onSegmentChange={(next) => {
+              setPeopleSegment(next);
+              router.setParams({ segment: next });
+            }}
             onLeft={() => router.back()}
           />
         );
@@ -539,9 +589,9 @@ export default function OrgConsoleScreen() {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Back"
-            hitSlop={12}
+            hitSlop={{ left: 12, right: 12 }}
             onPress={() => router.back()}
-            className="flex-1 flex-row items-center gap-[14px]"
+            className="min-h-tap flex-1 flex-row items-center gap-[14px]"
           >
             {/* maki:arrow, drawn pointing right in the file and flipped in
                 the frame (rotate-180). */}
@@ -572,50 +622,25 @@ export default function OrgConsoleScreen() {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Organization notification settings"
-            hitSlop={6}
+            // 44 drawn (icon-button size, app/lib/sizing.ts), not the frame's
+            // 38 + 6 of slop: same target, and it now matches the other discs.
             onPress={() => router.push(`/org/${orgId}/notifications`)}
-            className="ml-[12px] h-[38px] w-[38px] items-center justify-center rounded-full border border-lhlBorderSoft bg-lhlSurface"
+            className="ml-[12px] h-tap w-tap items-center justify-center rounded-full border border-lhlBorderSoft bg-lhlSurface"
           >
             <MegaphoneLineIcon width={23} height={23} color={colors.ink} />
           </Pressable>
         </View>
 
-        {/* --- Section tabs (10463:35460): 14pt labels, 8pt over a 2pt
-            underline, the row over a 1pt beige rule.
-            Each tab's touch box is wider and taller than its label: padding
-            on the Pressable cancelled by an equal negative margin (and the
-            row pulled up by the same 8pt), so nothing moves on screen. Bare
-            labels were ~17pt tall and only as wide as the word, and taps
-            just beside "Events" or "People" missed. Padding rather than
-            hitSlop because Android ignores the part of a hitSlop that
-            falls outside the parent's bounds. --- */}
-        <View className="-mt-[8px]">
-          <View accessibilityRole="tablist" className="flex-row justify-between gap-[12px]">
-            {TABS.map((key) => {
-              const active = tab === key;
-              return (
-                <Pressable
-                  key={key}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => selectTab(key)}
-                  hitSlop={{ bottom: 8 }}
-                  className="-mx-[8px] gap-[8px] px-[8px] pt-[8px]"
-                >
-                  <Text
-                    className={`font-roboto text-[14px] ${
-                      active ? 'text-lhlAccent' : 'text-lhlSecondaryTextGrey'
-                    }`}
-                  >
-                    {TAB_LABELS[key]}
-                  </Text>
-                  <View className={`h-[2px] ${active ? 'bg-lhlBurntOrange' : 'bg-transparent'}`} />
-                </Pressable>
-              );
-            })}
-          </View>
-          <View className="h-px bg-lhlBorderSoft" />
-        </View>
+        {/* --- Section tabs (10463:35460) ---
+            ConsoleTabRow: 44pt tabs with 15pt labels, scrolling when six
+            don't fit (see its comment in ConsoleUi). bleed=20 matches this
+            header's px-[20px], so a clipped tab is cut at the screen edge. */}
+        <ConsoleTabRow
+          tabs={TABS.map((key) => ({ key, label: TAB_LABELS[key] }))}
+          value={tab}
+          onChange={selectTab}
+          bleed={20}
+        />
       </View>
 
       {header.isLoading ? (

@@ -149,7 +149,7 @@ export default function ExploreTrendingHero({ events, now, onSeeAll }: Props) {
         <Text accessibilityRole="header" style={[TYPE.sectionTitle, { color: colors.ink }]}>
           TRENDING THIS WEEK
         </Text>
-        <SeeAllLink onPress={onSeeAll} hitSlop={10} accessibilityLabel="See all trending events">
+        <SeeAllLink onPress={onSeeAll} accessibilityLabel="See all trending events">
           <Text style={[TYPE.sectionLink, { color: colors.accent }]}>See all</Text>
           <CaretRightIcon size={14} color={colors.accent} weight="bold" />
         </SeeAllLink>
@@ -285,7 +285,12 @@ function TrendingCard({
             onError={() => setFailedFlyerUri(flyerUri)}
           />
         ) : (
-          <EventFlyerPlaceholder seed={event.id} variant="fractalGlass" />
+          <EventFlyerPlaceholder
+            seed={event.id}
+            variant="fractalGlass"
+            tags={event.tags}
+            bucket={event.discovery_bucket}
+          />
         )}
         <View
           style={[StyleSheet.absoluteFill, { backgroundColor: HERO_SCRIM }]}

@@ -4,6 +4,7 @@ import ResultsErrorBoundary from '@/app/components/ErrorBoundary';
 import { ApiEvent } from '@/app/components/EventCard';
 import EventMiniCard from '@/app/components/EventMiniCard';
 import MapViewWrapper, { LocatedEvent, MapRegion } from '@/app/components/MapViewWrapper';
+import { NATIVE_MAPS_AVAILABLE } from '@/app/lib/nativeMaps';
 import ExploreFilterButton from '@/app/components/explore/ExploreFilterButton';
 import ExploreFilterSheet from '@/app/components/explore/ExploreFilterSheet';
 import ExploreInterestGrid, {
@@ -33,6 +34,7 @@ import {
   type OrgFilters,
 } from '@/app/lib/orgFilters';
 import { feed as feedKeys, org as orgKeys, user as userKeys } from '@/app/lib/queryKeys';
+import { MIN_TAP_TARGET } from '@/app/lib/sizing';
 import { useThemeColors } from '@/app/lib/themeColors';
 import { useTabBarOverlap } from '@/app/lib/glassTabBar';
 import { TYPE } from '@/app/lib/typography';
@@ -73,7 +75,6 @@ import {
   ActivityIndicator,
   FlatList,
   Keyboard,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -105,7 +106,10 @@ type OrgSearchResponse = {
 const ORG_PAGE_SIZE = 20;
 type ViewMode = 'list' | 'map';
 
-const IS_WEB = Platform.OS === 'web';
+// No map on web (react-native-maps has no web renderer) or on an Android build
+// without a Google Maps key (see app/lib/nativeMaps.ts): Explore is list-only
+// there, with no List/Map toggle to switch into a map that can't draw.
+const HAS_MAP = NATIVE_MAPS_AVAILABLE;
 const SEARCH_DEBOUNCE_MS = 300;
 
 /**
@@ -207,8 +211,8 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
           onPress={() => void retry()}
           accessibilityRole="button"
           accessibilityLabel="Reload Explore"
-          hitSlop={8}
-          style={{ marginTop: 20 }}
+          // marginTop 20 less the band's ~13pt above the label.
+          style={[TEXT_BUTTON_BAND, { marginTop: 7 }]}
         >
           <Text style={[TYPE.sectionLink, { color: colors.accent }]}>Reload</Text>
         </TouchableOpacity>
@@ -236,6 +240,14 @@ const INTEREST_SPINNER_MS = 450;
 
 /** The 44pt tap-target floor, met with height rather than hitSlop. */
 const SEARCH_BAR_HEIGHT = 44;
+
+/**
+ * A bare text button's touch band: 44 tall (app/lib/sizing.ts) around an 18pt
+ * sectionLink label, so it adds ~13pt above and below the text. Replaces the
+ * old 8-10pt hitSlop, which left these at 34-38. Call sites take the 13pt back
+ * out of an adjacent margin where moving the label would show.
+ */
+const TEXT_BUTTON_BAND = { minHeight: MIN_TAP_TARGET, justifyContent: 'center' } as const;
 
 /** Figma: 20px page gutters, 18px between the two columns. */
 const GUTTER = 20;
@@ -804,7 +816,7 @@ export default function ExploreScreen() {
   // The org destinations are list-only — there is nothing to pin on a map.
   // They render orgs as the list's own rows (see body()); `orgSection` is only
   // the org block that rides above the events when searching from Trending.
-  const showList = viewMode === 'list' || IS_WEB || orgMode;
+  const showList = viewMode === 'list' || !HAS_MAP || orgMode;
 
   /**
    * Swipe between the list and the map (lib/useSwipeSwitch.ts). The map sits
@@ -820,7 +832,7 @@ export default function ExploreScreen() {
    * there) or in the org views (nothing to map).
    */
   const swipe = useSwipeSwitch({
-    enabled: !IS_WEB && !orgMode,
+    enabled: HAS_MAP && !orgMode,
     canSwipe: (direction) => (direction === -1 ? viewMode === 'list' : viewMode === 'map'),
     onSwitch: (direction) => {
       dismissSearch();
@@ -839,7 +851,7 @@ export default function ExploreScreen() {
   // the page's detector gets this inert stand-in instead, so panning the map
   // anywhere else is left entirely to the map.
   const inertGesture = useMemo(() => Gesture.Pan().enabled(false), []);
-  const onMap = viewMode === 'map' && !IS_WEB && !orgMode;
+  const onMap = viewMode === 'map' && HAS_MAP && !orgMode;
 
   // The map is built once and then kept (see body()). Built on first use, or
   // quietly a moment after the feed has loaded, so even the FIRST tap on the
@@ -849,7 +861,7 @@ export default function ExploreScreen() {
   if (!showList && !mapMounted) setMapMounted(true);
   const feedLoaded = eventsQuery.isSuccess;
   useEffect(() => {
-    if (IS_WEB || mapMounted || !feedLoaded) return;
+    if (!HAS_MAP || mapMounted || !feedLoaded) return;
     const timer = setTimeout(() => setMapMounted(true), 800);
     return () => clearTimeout(timer);
   }, [mapMounted, feedLoaded]);
@@ -896,9 +908,9 @@ export default function ExploreScreen() {
           <Text style={[TYPE.pageTitle, { color: colors.ink }]}>Explore</Text>
         </View>
 
-        {/* Toggle hidden on web — react-native-maps has no web renderer — and on
-            the Orgs feed, which has nothing to map. */}
-        {!IS_WEB && !orgMode && (
+        {/* Toggle hidden where there is no map (see HAS_MAP) and on the Orgs
+            feed, which has nothing to map. */}
+        {HAS_MAP && !orgMode && (
           <View
             style={{
               flexDirection: 'row',
@@ -1036,7 +1048,8 @@ export default function ExploreScreen() {
             alignItems: 'center',
             gap: 10,
             paddingHorizontal: 20,
-            marginBottom: 14,
+            // 14 less the ~13pt the Clear button's 44pt band adds below its label.
+            marginBottom: 1,
           }}
         >
           <Text style={[TYPE.body, { flex: 1, color: colors.inkSecondary }]}>{resultSummary}</Text>
@@ -1044,7 +1057,7 @@ export default function ExploreScreen() {
             onPress={() => setFilters(EMPTY_FILTERS)}
             accessibilityRole="button"
             accessibilityLabel="Clear all filters"
-            hitSlop={10}
+            style={TEXT_BUTTON_BAND}
           >
             <Text style={[TYPE.sectionLink, { color: colors.accent }]}>Clear</Text>
           </TouchableOpacity>
@@ -1081,8 +1094,10 @@ export default function ExploreScreen() {
           onPress={() => setOrgFilters(EMPTY_ORG_FILTERS)}
           accessibilityRole="button"
           accessibilityLabel="Clear organization filters"
-          hitSlop={10}
-          style={{ marginTop: 4 }}
+          // Negative top margin: the band overlaps the copy above (inside the
+          // same column, so Android still routes the touch) and the label sits
+          // where marginTop 4 put it.
+          style={[TEXT_BUTTON_BAND, { marginTop: -9 }]}
         >
           <Text style={[TYPE.sectionLink, { color: colors.accent }]}>Clear filters</Text>
         </TouchableOpacity>
@@ -1354,8 +1369,8 @@ export default function ExploreScreen() {
                     onPress={() => setFilters(EMPTY_FILTERS)}
                     accessibilityRole="button"
                     accessibilityLabel="Clear all filters"
-                    style={{ marginTop: 12 }}
-                    hitSlop={10}
+                    // marginTop 12 less the band's ~13pt above the label.
+                    style={[TEXT_BUTTON_BAND, { marginTop: -1 }]}
                   >
                     <Text style={[TYPE.sectionLink, { color: colors.accent }]}>Clear filters</Text>
                   </TouchableOpacity>

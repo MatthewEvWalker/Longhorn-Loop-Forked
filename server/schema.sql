@@ -122,6 +122,10 @@ CREATE TABLE IF NOT EXISTS organizations (
   -- NULL on every row today: nothing writes it yet -- the org console has no
   -- edit-profile screen -- so this is the read side only.
   bio TEXT,
+  -- HornsLink's own description of the org, plain text, rewritten by the daily
+  -- directory scrape (LOOP-347, migration 0049). Separate from `bio` on
+  -- purpose: the scraper must never overwrite what officers wrote.
+  description TEXT,
   -- Public "Email the org" address the org chooses (LOOP-337, migration
   -- 0024). Never president_email, which is the private claim address.
   contact_email TEXT,
@@ -824,3 +828,20 @@ CREATE TABLE IF NOT EXISTS event_reports (
 );
 
 CREATE INDEX IF NOT EXISTS idx_event_reports_event ON event_reports(event_id);
+
+-- LOOP-350: one row per item a feed response returned. This is the
+-- denominator for click-through rate and the source of negative examples.
+-- This will help substantiate future ML work.
+CREATE TABLE IF NOT EXISTS feed_impressions (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id      INTEGER REFERENCES users(id) ON DELETE CASCADE,  -- null = signed out
+  item_type    TEXT NOT NULL CHECK (item_type IN ('event','org')),
+  item_id      INTEGER NOT NULL,
+  surface      TEXT NOT NULL,          -- 'home' | 'explore' | 'bucket' | 'org_search'
+  section_key  TEXT,                   -- e.g. 'upcoming', 'bucket:tech'
+  position     INTEGER NOT NULL,
+  score        REAL,                   -- ranking score; NULL until rankEvents exposes it
+  shown_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_feed_impr_user_time ON feed_impressions(user_id, shown_at);
+CREATE INDEX IF NOT EXISTS idx_feed_impr_item ON feed_impressions(item_type, item_id);
