@@ -21,7 +21,8 @@
 //      might never come. That's also why removing a social doesn't mark the
 //      form dirty — it's already persisted. The picture is the same idea one
 //      step further: it has its own screen (profile/edit-picture.tsx) that
-//      saves on its own, so this form's Save never sends it.
+//      saves on its own, so this form's Save never sends it. The cover photo
+//      (CoverPhotoEditor) saves on its own too.
 //   2. Everything else is deferred and diffed against the loaded profile, so
 //      Save only lights up on a real change and backing out with edits
 //      pending raises LeaveWithoutSavingModal (LOOP-182).
@@ -33,8 +34,10 @@ import OpenLinkModal, { useOpenLinkGuard } from '@/app/components/modals/OpenLin
 import PillDropdownField from '@/app/components/inputs/PillDropdownField';
 import SearchablePillDropdownField from '@/app/components/inputs/SearchablePillDropdownField';
 import { AvatarDisplay } from '@/app/components/profile/AvatarDisplay';
+import CoverPhotoEditor from '@/app/components/profile/CoverPhotoEditor';
 import { useOnboarding } from '@/app/context/OnboardingContext';
 import { ApiError, api } from '@/app/lib/api';
+import { suspendedMessage } from '@/app/lib/moderationAlert';
 import { ALL_INTEREST_TAGS, INTEREST_CATEGORIES } from '@/app/lib/interestCategories';
 import { majorsForYear, normalizeMajors, partitionMajorsForYear } from '@/app/lib/majors';
 import { user as userKeys } from '@/app/lib/queryKeys';
@@ -49,6 +52,7 @@ import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -61,6 +65,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useThemeColors } from '@/app/lib/themeColors';
 import type { AvatarConfig } from '@/shared/avatar';
 import { BIO_WARN_REMAINING, MAX_BIO, normalizeBio } from '@/shared/bio';
+import { moderationNotice, type ModerationResult } from '@/shared/moderation';
 import { CONTROL_HEIGHT, hitSlopFor } from '@/app/lib/sizing';
 import IconButton from '@/app/components/buttons/IconButton';
 
@@ -76,9 +81,12 @@ interface MeResponse {
     year_classification: string | null;
     unique_classification: string[];
     bio: string | null;
+    /** Set while the bio is hidden from other people (LOOP-402). */
+    bio_moderation?: ModerationResult | null;
     avatar: number | null;
     avatar_config: AvatarConfig | null;
     profile_photo_url: string | null;
+    cover_photo_url?: string | null;
     majors: string[];
     tags: string[];
     socials: LinkedSocial[];
@@ -149,8 +157,23 @@ export default function EditProfileScreen() {
 
   // Seed the form once the profile arrives. Keyed on the loaded values rather
   // than a ran-once flag so a background refetch that changes the server copy
-  // is still reflected.
+  // is still reflected. Only on the values this form edits: a cover photo or a
+  // linked social saves on its own and refetches the profile, and re-seeding
+  // then would throw away a name or bio still being typed.
   const loaded = data?.user;
+  const formSeed = loaded
+    ? JSON.stringify([
+        loaded.first_name,
+        loaded.last_name,
+        loaded.year_classification,
+        loaded.bio,
+        loaded.majors,
+        loaded.unique_classification,
+        loaded.tags,
+        loaded.home_building ?? null,
+      ])
+    : null;
+  const bioNotice = moderationNotice(loaded?.bio_moderation, 'bio');
   useEffect(() => {
     if (!loaded) return;
     setFirstName(loaded.first_name ?? '');
@@ -166,7 +189,9 @@ export default function EditProfileScreen() {
     setUniqueClass(loaded.unique_classification ?? []);
     setTags(loaded.tags ?? []);
     setHomeBuilding(loaded.home_building ?? null);
-  }, [loaded]);
+    // formSeed stands in for `loaded`: see above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [formSeed]);
 
   // The UT building list (LOOP-340) lives on the server; it changes when UT
   // adds a building, not during a session, so it is fetched once.
@@ -236,6 +261,11 @@ export default function EditProfileScreen() {
         },
       }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: userKeys.me() }),
+    onError: (err) =>
+      Alert.alert(
+        'Could not save your profile',
+        suspendedMessage(err) ?? 'Something went wrong. Please try again.',
+      ),
   });
 
   const addSocial = useMutation({
@@ -259,13 +289,12 @@ export default function EditProfileScreen() {
     router.back();
   };
 
-  const handleSave = async () => {
+  const handleSave = () => {
     if (!isNameValid) {
       setShowNameError(true);
       return;
     }
-    await saveProfile.mutateAsync();
-    router.back();
+    saveProfile.mutate(undefined, { onSuccess: () => router.back() });
   };
 
   const handleAddSocial = async (platform: SocialPlatformId, url: string) => {
@@ -380,25 +409,27 @@ export default function EditProfileScreen() {
               Editing Profile
             </Text>
 
-            {/* Avatar + Edit photo */}
-            <View className="mt-[14px] items-center">
-              <View className="h-[92px] w-[92px] overflow-hidden rounded-full border-2 border-lhlInk bg-lhlPlaceholderGrey">
-                {loaded ? <AvatarDisplay user={loaded} size={92} /> : null}
-              </View>
-              {/* Opens Edit Profile Picture (LOOP-253), which replaced the
+            {/* Cover, then the avatar across its bottom edge, as on the profile. */}
+            <View className="mt-[14px]">
+              <CoverPhotoEditor photoUrl={loaded?.cover_photo_url ?? null} token={token}>
+                <View className="h-[92px] w-[92px] overflow-hidden rounded-full border-2 border-lhlInk bg-lhlPlaceholderGrey">
+                  {loaded ? <AvatarDisplay user={loaded} size={92} /> : null}
+                </View>
+                {/* Opens Edit Profile Picture (LOOP-253), which replaced the
                   six-preset grid that used to sit behind this button. */}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Edit photo"
-                onPress={() => router.push('/profile/edit-picture')}
-                // Compact pill + slop to 44 (app/lib/sizing.ts); was ~26 / 12px.
-                hitSlop={hitSlopFor(CONTROL_HEIGHT.compact)}
-                className="mt-[10px] min-h-control-sm justify-center rounded-full border border-lhlInk bg-lhlSurface px-[16px]"
-              >
-                <Text className="font-['Roboto-Flex'] text-control font-medium text-lhlInk">
-                  Edit photo
-                </Text>
-              </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Edit photo"
+                  onPress={() => router.push('/profile/edit-picture')}
+                  // Compact pill + slop to 44 (app/lib/sizing.ts); was ~26 / 12px.
+                  hitSlop={hitSlopFor(CONTROL_HEIGHT.compact)}
+                  className="mt-[10px] min-h-control-sm justify-center rounded-full border border-lhlInk bg-lhlSurface px-[16px]"
+                >
+                  <Text className="font-['Roboto-Flex'] text-control font-medium text-lhlInk">
+                    Edit photo
+                  </Text>
+                </Pressable>
+              </CoverPhotoEditor>
             </View>
 
             {/* First / Last name */}
@@ -532,6 +563,20 @@ export default function EditProfileScreen() {
                   {bio.length} / {MAX_BIO}
                 </Text>
               </View>
+              {bioNotice ? (
+                <Text className="mt-[6px] font-roboto text-[12px] text-lhlDestructiveRed">
+                  {bioNotice.title}. {bioNotice.body}
+                </Text>
+              ) : null}
+              {bioNotice && loaded?.bio_moderation?.can_appeal ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => router.push('/appeal?type=bio')}
+                  className="min-h-tap justify-center self-start"
+                >
+                  <Text className="font-roboto-semibold text-control text-lhlAccent">Appeal</Text>
+                </Pressable>
+              ) : null}
             </View>
 
             {/* Classification before majors, as in onboarding: it decides
@@ -786,9 +831,9 @@ export default function EditProfileScreen() {
             setShowNameError(true);
             return;
           }
-          await saveProfile.mutateAsync();
+          // Closed either way: iOS will not show an alert over an open modal.
           setShowLeaveModal(false);
-          router.back();
+          saveProfile.mutate(undefined, { onSuccess: () => router.back() });
         }}
         onDismiss={() => setShowLeaveModal(false)}
       />

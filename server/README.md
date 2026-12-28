@@ -139,6 +139,19 @@ to log what would be written without touching D1, or omit it (or set
 `false`) to upsert for real. `maxEvents` caps how many events are processed
 (default 500).
 
+```bash
+curl -X POST http://localhost:8787/events/scrape/hornslinkOrgs \
+  -H "Authorization: Bearer dev-cron-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"tagOnly":true,"limit":50}'
+```
+
+Tags organizations waiting in the queue (`organizations.tags_stale = 1`)
+without scraping HornsLink; `limit` is 100 at most. The response's `remaining`
+is how many are still queued. The daily org job does this too, after its
+scrape. Local dev has no AI binding, so there you only get keyword tags and
+`remaining` never falls.
+
 ## Secrets
 
 - `.dev.vars` — used by `wrangler dev`. Git-ignored. Copy `.dev.vars.example` to start.
@@ -171,6 +184,77 @@ notices prod is behind:
 - `GET /health/schema` returns **503** with the `pending` migration names
   while prod is missing any, 200 otherwise. Point an uptime monitor at it.
 - Every cron tick logs `[cron] database is behind the code: ...` while it is.
+
+## Moderation log
+
+LOOP-402. Every event, announcement and org post is checked by two Workers AI
+models, plus a larger third one when they disagree. The result goes in
+`moderation_checks`. Code and tunables are in `src/lib/moderation/`.
+
+`MODERATION_MODE` in `wrangler.toml` (deploy to apply):
+
+| Mode      | What happens                                                                                                                |
+| --------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `off`     | Nothing runs                                                                                                                |
+| `log`     | Checks run in the background. New posts are never held back                                                                 |
+| `enforce` | Posting waits for the check. `limit` keeps a post out of feeds, `reject` hides it from everyone but its author and officers |
+
+Move to `enforce` only after reading what `log` would have rejected. Going back
+to `log` or `off` stops new decisions; posts still waiting on an outage are
+released, posts already limited or hidden stay that way.
+
+**Reports** (`reports.ts`) are acted on in both `log` and `enforce`. The first
+one has the AI check the post again, 5 points take it out of feeds while the
+larger model decides, and 10 keep it out of feeds whatever the AI says. Only the
+AI (or a moderator) can hide a post. In `off`, 5 reports hide it, as before.
+
+The AI only reads words. A report about a person, about anything with a picture,
+or for `misinformation` or `other` gets no "it doesn't break our rules" from it:
+`needs_person` is 1, `outcome` stays NULL, and the email to `MODERATION_EMAIL`
+says a person has to look.
+
+**Appeals** (`appeals.ts`): one per decision, answered by the larger model. It is
+not shown what the author wrote.
+
+**Accounts** (`accounts.ts`): three rejected posts in 30 days, or one threat,
+flags the account and emails moderators. Only a moderator can suspend anyone.
+
+Reports with `needs_person` = 1 wait at the top of the moderation screen. "Keep"
+closes them with nothing held against the reporters, "Dismiss reports" counts them
+as wrong. Reports about organizations are only emailed.
+
+**Moderators** use Settings > Moderation in the app, and get the emails (flags,
+threats, and a summary on Mondays at 9:00). While there are none, those go to
+`MODERATION_EMAIL`, which also gets an email for every report. Add one with:
+
+```bash
+npx wrangler d1 execute loop-db --remote --command \
+  "INSERT INTO moderators (user_id) SELECT id FROM users WHERE email = '...'"
+# and to remove one
+npx wrangler d1 execute loop-db --remote --command \
+  "DELETE FROM moderators WHERE user_id = (SELECT id FROM users WHERE email = '...')"
+```
+
+- If Workers AI is down, posts still go through (as `limited` in `enforce`) and
+  the check is retried every 15 minutes, up to 8 times.
+- Rows hold a copy of the post. They are deleted after 90 days, or with the
+  author's account.
+
+```sql
+-- what would have been rejected or held back
+SELECT id, decision, reason, content_json, calls_json, created_at
+FROM moderation_checks WHERE decision <> 'publish' ORDER BY id DESC LIMIT 50;
+
+-- decisions per day
+SELECT date(created_at) AS day, decision, COUNT(*) AS n
+FROM moderation_checks GROUP BY day, decision ORDER BY day DESC;
+
+-- usage per day and model (10,000 neurons a day are free)
+SELECT date(m.created_at) AS day, j.value ->> 'model' AS model, COUNT(*) AS calls,
+       ROUND(SUM(j.value ->> 'neurons')) AS neurons
+FROM moderation_checks m, json_each(m.calls_json) j
+GROUP BY day, model ORDER BY day DESC;
+```
 
 ## Event Images
 

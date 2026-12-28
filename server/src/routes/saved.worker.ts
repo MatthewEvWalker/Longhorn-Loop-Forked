@@ -1,10 +1,10 @@
 // Saved-events (bookmark) routes for Cloudflare Worker
 import { Hono } from 'hono';
 import { blockedAuthorFilter } from '../lib/blocks';
+import { EVENT_NOT_HIDDEN, isHiddenState } from '../lib/moderation/visibility';
 import { NOT_DRAFT_CONDITION } from '../lib/eventVisibility';
 import { getAuthUser, getUserId } from '../lib/utils';
 import type { Env } from '../worker';
-import { REPORT_HIDE_THRESHOLD } from './events.worker';
 
 export const savedRoutes = new Hono<{ Bindings: Env }>();
 
@@ -32,6 +32,8 @@ savedRoutes.get('/', async (c) => {
        -- Defence in depth (LOOP-360): POST below refuses to save a draft, but
        -- a bookmark list is a public-facing read and must not depend on that.
        AND ${NOT_DRAFT_CONDITION}
+       -- Hidden by moderation (LOOP-402).
+       AND ${EVENT_NOT_HIDDEN}
        -- Deleted by its host (DELETE /events/:id sets status = 'cancelled',
        -- LOOP-277). The delete modal promises savers "will no longer see it",
        -- and the event page now 404s for them, so a card left here would open
@@ -41,16 +43,15 @@ savedRoutes.get('/', async (c) => {
        -- everyone. Same two rules as loadCandidates in feed.worker.ts and GET
        -- /events/:id, which already 404s these -- without them here, reporting
        -- an event you had saved left it in your Saved list.
-       AND (SELECT COUNT(*) FROM event_reports er WHERE er.event_id = e.id) < ?
        AND NOT EXISTS (
          SELECT 1 FROM event_reports er2 WHERE er2.event_id = e.id AND er2.user_id = ?
        )
      ${blocked.sql}
      ORDER BY e.start_datetime ASC`,
   )
-    // Positional: s.user_id, the two report binds, then the block filter's.
+    // Positional: s.user_id, the report bind, then the block filter's.
     // The saved_events rows themselves are left alone, as with blocking above.
-    .bind(userId, REPORT_HIDE_THRESHOLD, userId, ...blocked.params)
+    .bind(userId, userId, ...blocked.params)
     .all();
 
   return c.json({ events: results });
@@ -68,26 +69,25 @@ savedRoutes.post('/:eventId', async (c) => {
   if (isNaN(eventId)) return c.json({ error: 'INVALID_EVENT_ID' }, 400);
 
   // A draft is not saveable (LOOP-360): same 404 as a missing id.
-  const event = await c.env.DB.prepare('SELECT status FROM events WHERE id = ?')
+  const event = await c.env.DB.prepare('SELECT status, moderation_state FROM events WHERE id = ?')
     .bind(eventId)
-    .first<{ status: string | null }>();
-  if (!event || event.status === 'draft') return c.json({ error: 'EVENT_NOT_FOUND' }, 404);
+    .first<{ status: string | null; moderation_state: string }>();
+  if (!event || event.status === 'draft' || isHiddenState(event.moderation_state))
+    return c.json({ error: 'EVENT_NOT_FOUND' }, 404);
 
-  const inserted = await c.env.DB.prepare(
-    `INSERT INTO saved_events (user_id, event_id)
-     VALUES (?, ?)
-     ON CONFLICT(user_id, event_id) DO NOTHING`,
-  )
-    .bind(userId, eventId)
-    .run();
-
-  // Keep the denormalized counter in sync, but only for a genuinely new
-  // bookmark so re-saving doesn't inflate save_count.
-  if (inserted.meta.changes > 0) {
-    await c.env.DB.prepare('UPDATE events SET save_count = save_count + 1 WHERE id = ?')
-      .bind(eventId)
-      .run();
-  }
+  // One batch, so the bookmark and the counter commit together or not at all
+  // (LOOP-353). `changes()` is what the statement just before touched: a
+  // re-save inserts nothing and so doesn't inflate save_count.
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO saved_events (user_id, event_id)
+       VALUES (?, ?)
+       ON CONFLICT(user_id, event_id) DO NOTHING`,
+    ).bind(userId, eventId),
+    c.env.DB.prepare(
+      'UPDATE events SET save_count = save_count + 1 WHERE id = ? AND changes() > 0',
+    ).bind(eventId),
+  ]);
 
   return c.json({ saved: true });
 });
@@ -103,19 +103,17 @@ savedRoutes.delete('/:eventId', async (c) => {
   const eventId = parseInt(c.req.param('eventId'), 10);
   if (isNaN(eventId)) return c.json({ error: 'INVALID_EVENT_ID' }, 400);
 
-  const deleted = await c.env.DB.prepare(
-    'DELETE FROM saved_events WHERE user_id = ? AND event_id = ?',
-  )
-    .bind(userId, eventId)
-    .run();
-
-  // Only decrement when a bookmark was actually removed, so a repeat DELETE
-  // can't drive save_count negative.
-  if (deleted.meta.changes > 0) {
-    await c.env.DB.prepare('UPDATE events SET save_count = save_count - 1 WHERE id = ?')
-      .bind(eventId)
-      .run();
-  }
+  // Batched like the save above. Only decrements when a bookmark was actually
+  // removed, so a repeat DELETE can't drive save_count negative.
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM saved_events WHERE user_id = ? AND event_id = ?').bind(
+      userId,
+      eventId,
+    ),
+    c.env.DB.prepare(
+      'UPDATE events SET save_count = save_count - 1 WHERE id = ? AND changes() > 0',
+    ).bind(eventId),
+  ]);
 
   return c.json({ saved: false });
 });

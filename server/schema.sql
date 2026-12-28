@@ -28,7 +28,18 @@ CREATE TABLE IF NOT EXISTS users (
   home_building TEXT,
   -- UT eduPersonPrincipalName, lowercase (LOOP-408, migration 0050). Set by
   -- loop-auth on UT sign-in; how it finds the account when the email changes.
-  ut_eppn TEXT
+  ut_eppn TEXT,
+  -- 'hidden' keeps the bio from other people until it is changed (LOOP-402,
+  -- migration 0060). See shared/moderation.ts.
+  moderation_state TEXT NOT NULL DEFAULT 'visible',
+  -- NULL = not suspended; year 9999 = until reviewed (LOOP-402, migration 0061).
+  suspended_until TEXT,
+  suspension_reason TEXT,
+  suspension_review_note TEXT,
+  suspension_review_at TEXT,
+  -- Uploaded picture across the top of the profile (migration 0062). NULL =
+  -- the plain cover band.
+  cover_photo_url TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ut_eppn ON users(ut_eppn);
 
@@ -141,6 +152,12 @@ CREATE TABLE IF NOT EXISTS organizations (
   -- directory scrape (LOOP-347, migration 0049). Separate from `bio` on
   -- purpose: the scraper must never overwrite what officers wrote.
   description TEXT,
+  -- Tagging queue for org_tags (LOOP-348, migration 0057). tags_stale 1 = the
+  -- name, bio or description changed since the LLM last tagged this org, or it
+  -- never has. tags_checked_at = last attempt, so failing orgs can't starve
+  -- the rest. updated_at can't do this job: every scrape bumps it.
+  tags_stale INTEGER NOT NULL DEFAULT 1,
+  tags_checked_at TEXT,
   -- Public "Email the org" address the org chooses (LOOP-337, migration
   -- 0024). Never president_email, which is the private claim address.
   contact_email TEXT,
@@ -250,6 +267,9 @@ CREATE TABLE IF NOT EXISTS events (
   -- 1 = cancelled because its org was deleted (migration 0053), so restoring
   -- the org knows which events to bring back.
   cancelled_with_org INTEGER NOT NULL DEFAULT 0,
+  -- 'visible' | 'limited' | 'hidden' | 'pending' (LOOP-402, migration 0059);
+  -- shared/moderation.ts says what each means.
+  moderation_state TEXT NOT NULL DEFAULT 'visible',
   UNIQUE(source, source_event_id)
 );
 
@@ -265,6 +285,9 @@ CREATE INDEX IF NOT EXISTS idx_events_host_status ON events(host_organization_id
 CREATE INDEX IF NOT EXISTS idx_events_point_category ON events(point_category_id);
 -- Finding a series' sibling dates (LOOP-399)
 CREATE INDEX IF NOT EXISTS idx_events_series_id ON events(series_id);
+-- The feed's candidate pool: filter on status and is_archived, order by start
+-- (LOOP-351)
+CREATE INDEX IF NOT EXISTS idx_events_feed ON events(status, is_archived, start_datetime);
 
 -- User settings -- preferences, notification toggles, delivery channels
 -- (LOOP-184). Created lazily; absent row means "all defaults".
@@ -612,7 +635,10 @@ CREATE TABLE IF NOT EXISTS org_posts (
   published_at TEXT,                          -- NULL = still scheduled
   -- Polls (LOOP-385, migration 0041); see the migration.
   poll_multi INTEGER NOT NULL DEFAULT 0,      -- 1 = several options per voter
-  poll_closes_at TEXT                         -- NULL = never closes
+  poll_closes_at TEXT,                        -- NULL = never closes
+  -- 'visible' | 'limited' | 'hidden' | 'pending' (LOOP-402, migration 0059);
+  -- shared/moderation.ts says what each means.
+  moderation_state TEXT NOT NULL DEFAULT 'visible'
 );
 
 CREATE INDEX IF NOT EXISTS idx_org_posts_org ON org_posts(org_id, id DESC);
@@ -705,7 +731,10 @@ CREATE TABLE IF NOT EXISTS event_announcements (
   -- the event page. Today that means rows in `notifications`; when push
   -- delivery exists it reads the same flag.
   notify INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  -- 'visible' | 'limited' | 'hidden' | 'pending' (LOOP-402, migration 0059);
+  -- shared/moderation.ts says what each means.
+  moderation_state TEXT NOT NULL DEFAULT 'visible'
 );
 CREATE INDEX IF NOT EXISTS idx_event_announcements_event
   ON event_announcements(event_id, created_at DESC);
@@ -817,6 +846,20 @@ CREATE TABLE IF NOT EXISTS event_tags (
 CREATE INDEX IF NOT EXISTS idx_event_tags_event  ON event_tags(event_id);
 CREATE INDEX IF NOT EXISTS idx_event_tags_bucket ON event_tags(bucket_id);
 
+-- Org tags -- event_tags for organizations (LOOP-348, migration 0057)
+CREATE TABLE IF NOT EXISTS org_tags (
+  org_id    INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  bucket_id TEXT    NOT NULL,
+  tag       TEXT    NOT NULL,
+  -- 'semantic' (the LLM picked it) or 'keyword' (the classifier fallback).
+  source    TEXT    NOT NULL DEFAULT 'keyword',
+  -- Ranking confidence for semantic tags; NULL for keyword tags.
+  score     REAL,
+  PRIMARY KEY (org_id, bucket_id, tag)
+);
+-- By bucket only: lookups by org_id already use the primary key's prefix.
+CREATE INDEX IF NOT EXISTS idx_org_tags_bucket ON org_tags(bucket_id);
+
 -- Notifications -- activity center entries per user
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -832,16 +875,37 @@ CREATE TABLE IF NOT EXISTS notifications (
   -- rows with no org (reminders, personal events).
   org_id INTEGER REFERENCES organizations(id) ON DELETE SET NULL,
   read_at TEXT,
+  -- Set when the push sender takes the row (LOOP-342, migration 0055).
+  push_claimed_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- The only read this table has is "WHERE user_id = ? ORDER BY created_at
 -- DESC", so the index carries both halves of it.
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_unpushed
+  ON notifications(id) WHERE push_claimed_at IS NULL;
 
--- Event reports -- user-submitted moderation reports. Once an event has
--- REPORT_HIDE_THRESHOLD (5) reports it is filtered from feeds for everyone.
--- The reporter also stops seeing it immediately regardless of the count.
+-- Push delivery (LOOP-342). See migration 0055.
+CREATE TABLE IF NOT EXISTS push_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token TEXT NOT NULL UNIQUE,
+  platform TEXT NOT NULL CHECK (platform IN ('ios', 'android')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_seen_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_push_tokens_user ON push_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS push_tickets (
+  ticket_id TEXT PRIMARY KEY,
+  token TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Event reports -- user-submitted moderation reports. What they add up to is in
+-- lib/moderation/reports.ts (LOOP-402). The reporter stops seeing the event
+-- immediately regardless.
 CREATE TABLE IF NOT EXISTS event_reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -849,6 +913,9 @@ CREATE TABLE IF NOT EXISTS event_reports (
   reasons TEXT NOT NULL,        -- JSON array of reason codes
   description TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  points REAL NOT NULL DEFAULT 1, -- what it was worth when made (migration 0060)
+  outcome TEXT,                   -- NULL until reviewed: 'kept' | 'limited' | 'removed'
+  needs_person INTEGER NOT NULL DEFAULT 1, -- 1: the AI finding nothing wrong is no answer
   UNIQUE(user_id, event_id)     -- one report per user per event
 );
 
@@ -866,6 +933,10 @@ CREATE TABLE IF NOT EXISTS content_reports (
   description TEXT    NOT NULL,
   snapshot    TEXT,
   created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  -- As on event_reports (LOOP-402, migration 0060).
+  points      REAL    NOT NULL DEFAULT 1,
+  outcome     TEXT,
+  needs_person INTEGER NOT NULL DEFAULT 1,
   UNIQUE (user_id, target_type, target_id)
 );
 CREATE INDEX IF NOT EXISTS idx_content_reports_target ON content_reports(target_type, target_id);
@@ -885,4 +956,81 @@ CREATE TABLE IF NOT EXISTS feed_impressions (
   shown_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_feed_impr_user_time ON feed_impressions(user_id, shown_at);
-CREATE INDEX IF NOT EXISTS idx_feed_impr_item ON feed_impressions(item_type, item_id);
+CREATE INDEX IF NOT EXISTS idx_feed_impr_item ON feed_impressions(item_type, item_id);
+
+-- Moderation log (LOOP-402, migration 0058). One row per check of a post, opened
+-- before any model is called so an outage leaves something to retry. content_json
+-- is a copy of what was checked; it goes with the author's account and after 90
+-- days. See the migration and lib/moderation/.
+CREATE TABLE IF NOT EXISTS moderation_checks (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  content_type    TEXT NOT NULL,
+  content_id      INTEGER NOT NULL,
+  trigger         TEXT NOT NULL,
+  author_user_id  INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  org_id          INTEGER,
+  content_json    TEXT NOT NULL,
+  word_hits       INTEGER NOT NULL DEFAULT 0,
+  decision        TEXT CHECK (decision IN ('publish', 'limit', 'reject')),
+  reason          TEXT,
+  mode            TEXT NOT NULL,
+  calls_json      TEXT NOT NULL DEFAULT '[]',
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  checked_at      TEXT,
+  -- When followers were told (migration 0059). NULL = still owed.
+  announced_at    TEXT,
+  -- A rejection later reversed (migration 0061).
+  overturned_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_moderation_checks_content
+  ON moderation_checks(content_type, content_id);
+CREATE INDEX IF NOT EXISTS idx_moderation_checks_author ON moderation_checks(author_user_id);
+CREATE INDEX IF NOT EXISTS idx_moderation_checks_created ON moderation_checks(created_at);
+CREATE INDEX IF NOT EXISTS idx_moderation_checks_retry
+  ON moderation_checks(next_attempt_at) WHERE next_attempt_at IS NOT NULL;
+
+-- Appeals, account flags and what moderators did (LOOP-402). See migration 0061.
+CREATE TABLE IF NOT EXISTS moderators (
+  user_id  INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  added_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS moderation_appeals (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  content_type TEXT NOT NULL,
+  content_id   INTEGER NOT NULL,
+  check_id     INTEGER NOT NULL,
+  explanation  TEXT,
+  outcome      TEXT CHECK (outcome IN ('upheld', 'overturned')),
+  created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (content_type, content_id, check_id)
+);
+
+CREATE TABLE IF NOT EXISTS moderation_flags (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reason     TEXT NOT NULL CHECK (reason IN ('strikes', 'threat')),
+  status     TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'dismissed', 'suspended')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  decided_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_moderation_flags_open
+  ON moderation_flags(user_id) WHERE status = 'open';
+
+CREATE TABLE IF NOT EXISTS moderation_actions (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  moderator_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  action            TEXT NOT NULL,
+  content_type      TEXT NOT NULL,
+  content_id        INTEGER NOT NULL,
+  reason            TEXT NOT NULL,
+  undo_json         TEXT NOT NULL,
+  undone_at         TEXT,
+  created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_moderation_actions_target
+  ON moderation_actions(content_type, content_id);

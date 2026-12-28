@@ -42,6 +42,7 @@ import PencilIcon from '@/assets/images/pencil.svg';
 import LhlGearIcon from '@/assets/icons/LhlGearIcon';
 import TextInputField from '@/app/components/inputs/TextInputField';
 import { useOnboarding } from '@/app/context/OnboardingContext';
+import { alertIfHeldBack, suspendedMessage, type Moderated } from '@/app/lib/moderationAlert';
 import { ApiError, api } from '@/app/lib/api';
 import { useGoToTab } from '@/app/lib/openInTabs';
 import { isEventHiddenForSession, removeEventEverywhere } from '@/app/lib/invalidateEvent';
@@ -91,6 +92,7 @@ interface MeResponse {
     avatar: number | null;
     avatar_config: AvatarConfig | null;
     profile_photo_url: string | null;
+    cover_photo_url?: string | null;
     majors: string[];
     tags: string[];
     socials: LinkedSocial[];
@@ -279,16 +281,20 @@ export default function ProfileScreen() {
   const postAnnouncement = useMutation({
     mutationFn: async ({ body, notify }: { body: string; notify: boolean }) => {
       if (!managed) throw new Error('NO_EVENT');
-      return api.post(`/events/${managed.id}/announcements`, {
+      return api.post<Moderated>(`/events/${managed.id}/announcements`, {
         token,
         body: { body, notify },
       });
     },
-    onSuccess: () => {
+    onSuccess: (response) => {
       closeAll();
+      alertIfHeldBack(response, 'announcement');
     },
-    onError: () => {
-      Alert.alert('Could not post announcement', 'Something went wrong. Please try again.');
+    onError: (error) => {
+      Alert.alert(
+        'Could not post announcement',
+        suspendedMessage(error) ?? 'Something went wrong. Please try again.',
+      );
     },
   });
 
@@ -420,6 +426,7 @@ export default function ProfileScreen() {
             }
           >
             <ProfileCover
+              photoUrl={profile?.cover_photo_url}
               avatar={profile ? <AvatarDisplay user={profile} size={PROFILE_AVATAR_SIZE} /> : null}
               preview={profile ? { kind: 'user', user: profile } : null}
               right={

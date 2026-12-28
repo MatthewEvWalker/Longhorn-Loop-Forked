@@ -16,7 +16,7 @@
 // Everything here is org-scoped: membership in one org grants nothing in
 // another, so every handler resolves the caller's role for the org in the URL.
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import {
   isProfileEventFilter,
   isPublicProfileTab,
@@ -76,6 +76,7 @@ import {
   listScheduledPosts,
   notifyPublished,
   publishPost,
+  postFor,
   toPost,
   updateOrgPost,
   updateScheduledPost,
@@ -128,18 +129,28 @@ import {
 } from '../lib/orgMemberships';
 import { generateCode } from '../lib/generateCode';
 import { orgIsActiveSql } from '../lib/orgActivity';
+import { orgListColumnsSql } from '../lib/orgListSql';
+import { recommendOrgs } from '../lib/orgRecommendations';
 import { deleteOrg } from '../lib/orgDeletion';
 import { listTiers, memberPointTotals, pointsEnabled, userPointsInOrgs } from '../lib/orgPoints';
 import { tierProgress } from '../../../shared/orgPoints';
 import { orgNameMatches } from '../../../shared/orgDeletion';
 import { INSIGHT_RANGES, isInsightRange } from '../../../shared/orgInsights';
+import type { ModerationResult } from '../../../shared/moderation';
 import { computeInsights, eventFunnel } from '../lib/orgInsights';
+import { moderate } from '../lib/moderation';
+import { refuseIfSuspended } from '../lib/moderation/accounts';
+import { appealResponse, fileAppeal } from '../lib/moderation/appeals';
+import { initialState, isEnforcing } from '../lib/moderation/config';
+import { setState } from '../lib/moderation/state';
+import { EVENT_IN_FEEDS, EVENT_NOT_HIDDEN } from '../lib/moderation/visibility';
 import {
   isSocialPlatformId,
   probeSocialUrl,
   socialUrlErrorMessage,
   validateSocialUrl,
 } from '../lib/socialLinks';
+import { notificationStatement } from '../lib/notifications';
 
 export const orgRoutes = new Hono<{ Bindings: Env }>();
 
@@ -429,6 +440,51 @@ function claimStateOf(row: {
   return 'available';
 }
 
+/** One org in a list response, from a row with the orgListColumnsSql columns. */
+function toOrgListItem(o: Record<string, unknown>) {
+  const claim_state = claimStateOf(
+    o as { verified: unknown; verification_status: unknown; admin_count: unknown },
+  );
+  return {
+    id: o.id,
+    name: o.name,
+    profile_picture: o.profile_picture,
+    category: o.category,
+    // Returned so org search can preview and, once LOOP-257 lands, match
+    // on it. NULL on every row until an admin writes one via PATCH.
+    bio: o.bio,
+    // All-time, for the Explore card's meta line (LOOP-293). Distinct
+    // from trending_score, which only counts the past 7 days.
+    follower_count: Number(o.follower_count ?? 0),
+    // The 7-day follow count `trending` already ranks by, exposed for the
+    // Orgs tab's "+142 this week" chip (LOOP-332). The same number, so the
+    // chip can never disagree with the order the cards came back in.
+    followers_this_week: Number(o.trending_score ?? 0),
+    // Whether the caller follows this org, so a Follow button can start in
+    // the right state instead of always reading "Follow".
+    is_following: Number(o.is_following) === 1,
+    // "Joined <Mon YYYY>" on the Explore card (LOOP-293). This is when
+    // Loop first saw the org, not when it was founded -- for scraped orgs
+    // that's the scrape that found them. Agreed with Matthew as the
+    // honest reading of "joined"; never derived from event dates.
+    created_at: o.created_at,
+    verified: Number(o.verified) === 1,
+    verification_status: o.verification_status,
+    claim_state,
+    // The client disables Send Email on this; the two register routes
+    // below enforce it again, because a disabled button is not a check.
+    claimable: claim_state === 'available',
+  };
+}
+
+/** ?limit= for the org lists: default ORG_SEARCH_LIMIT, 1 to ORG_SEARCH_MAX_LIMIT. */
+function orgListLimit(raw: string | undefined): number {
+  const n = Number(raw);
+  return Number.isFinite(n)
+    ? Math.min(Math.max(Math.trunc(n), 1), ORG_SEARCH_MAX_LIMIT)
+    : ORG_SEARCH_LIMIT;
+}
+
 /** One ORDER BY column, shared between the query's ORDER BY and its keyset WHERE. */
 type SortKey = { expr: string; dir: 'ASC' | 'DESC'; field: string };
 
@@ -636,10 +692,7 @@ orgRoutes.get('/search', async (c) => {
     return c.json({ query: q, sort, organizations: [], nextCursor: null });
   }
 
-  const rawLimit = Number(c.req.query('limit'));
-  const limit = Number.isFinite(rawLimit)
-    ? Math.min(Math.max(Math.trunc(rawLimit), 1), ORG_SEARCH_MAX_LIMIT)
-    : ORG_SEARCH_LIMIT;
+  const limit = orgListLimit(c.req.query('limit'));
 
   const isTruthyFlag = (v: string | undefined) => v === 'true' || v === '1';
   const verifiedOnly = isTruthyFlag(c.req.query('verified'));
@@ -711,6 +764,7 @@ orgRoutes.get('/search', async (c) => {
       `EXISTS (SELECT 1 FROM events e
                 WHERE e.host_organization_id = o.id
                   AND e.status = 'active'
+                  AND ${EVENT_IN_FEEDS}
                   AND e.start_datetime > ${SQL_NOW_ISO})`,
     );
   }
@@ -722,14 +776,7 @@ orgRoutes.get('/search', async (c) => {
   // keyset WHERE below, instead of repeating the subqueries in three places.
   const { results } = await c.env.DB.prepare(
     `WITH scored AS (
-       SELECT o.id, o.name, o.profile_picture, o.category, o.verified,
-              o.verification_status, o.bio, o.created_at,
-              (SELECT COUNT(*) FROM org_followers f
-                WHERE f.org_id = o.id) AS follower_count,
-              (SELECT COUNT(*) FROM org_members m
-                WHERE m.org_id = o.id AND m.role = 'admin') AS admin_count,
-              (SELECT COUNT(*) FROM org_followers f
-                WHERE f.org_id = o.id AND f.created_at >= datetime('now', '-7 days')) AS trending_score,
+       SELECT ${orgListColumnsSql('o')},
               -- Primary-key lookup on (org_id, user_id), so one cheap probe per row.
               EXISTS (SELECT 1 FROM org_followers f
                        WHERE f.org_id = o.id AND f.user_id = ?) AS is_following
@@ -762,42 +809,33 @@ orgRoutes.get('/search', async (c) => {
   return c.json({
     query: q,
     sort,
-    organizations: page.map((o) => {
-      const claim_state = claimStateOf(
-        o as { verified: unknown; verification_status: unknown; admin_count: unknown },
-      );
-      return {
-        id: o.id,
-        name: o.name,
-        profile_picture: o.profile_picture,
-        category: o.category,
-        // Returned so org search can preview and, once LOOP-257 lands, match
-        // on it. NULL on every row until an admin writes one via PATCH.
-        bio: o.bio,
-        // All-time, for the Explore card's meta line (LOOP-293). Distinct
-        // from trending_score, which only counts the past 7 days.
-        follower_count: Number(o.follower_count ?? 0),
-        // The 7-day follow count `trending` already ranks by, exposed for the
-        // Orgs tab's "+142 this week" chip (LOOP-332). The same number, so the
-        // chip can never disagree with the order the cards came back in.
-        followers_this_week: Number(o.trending_score ?? 0),
-        // Whether the caller follows this org, so a Follow button can start in
-        // the right state instead of always reading "Follow".
-        is_following: Number(o.is_following) === 1,
-        // "Joined <Mon YYYY>" on the Explore card (LOOP-293). This is when
-        // Loop first saw the org, not when it was founded -- for scraped orgs
-        // that's the scrape that found them. Agreed with Matthew as the
-        // honest reading of "joined"; never derived from event dates.
-        created_at: o.created_at,
-        verified: Number(o.verified) === 1,
-        verification_status: o.verification_status,
-        claim_state,
-        // The client disables Send Email on this; the two register routes
-        // below enforce it again, because a disabled button is not a check.
-        claimable: claim_state === 'available',
-      };
-    }),
+    organizations: page.map(toOrgListItem),
     nextCursor,
+  });
+});
+
+// GET /orgs/recommended -- orgs this user might want to follow (LOOP-349).
+//
+// MUST stay above /:orgId (see above).
+//
+// Ranked by interest match, followers and verification (lib/scoring.ts). Leaves
+// out deleted and quiet orgs, and any the caller follows or belongs to. A
+// caller with no interests saved gets the most followed orgs instead.
+//
+//   limit   default ORG_SEARCH_LIMIT, max ORG_SEARCH_MAX_LIMIT.
+//
+// Same org fields as /orgs/search, so a list can switch between the two. Not
+// paged: it is a short suggestion list, and /orgs/search is the directory.
+orgRoutes.get('/recommended', async (c) => {
+  const auth = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
+  if (!auth) return c.json({ error: 'UNAUTHORIZED' }, 401);
+
+  // 0 matches nobody, as in /search.
+  const viewerId = (await getUserId(c.env.DB, auth.email)) ?? 0;
+  const rows = await recommendOrgs(c.env.DB, viewerId, orgListLimit(c.req.query('limit')));
+  return c.json({
+    // Followed orgs are never in here, so is_following is always false.
+    organizations: rows.map((row) => toOrgListItem({ ...row, is_following: 0 })),
   });
 });
 
@@ -1280,6 +1318,9 @@ orgRoutes.patch('/:orgId', async (c) => {
   if (!member.ok) return c.json({ error: member.error }, member.status);
   if (member.role !== 'admin') return c.json({ error: 'FORBIDDEN' }, 403);
 
+  const suspended = await refuseIfSuspended(c, member.userId);
+  if (suspended) return suspended;
+
   const body = await c.req.json().catch(() => null);
   if (!body || typeof body !== 'object') return c.json({ error: 'INVALID_BODY' }, 400);
 
@@ -1304,8 +1345,17 @@ orgRoutes.patch('/:orgId', async (c) => {
     );
   }
 
-  const result = await c.env.DB.prepare('UPDATE organizations SET bio = ? WHERE id = ?')
-    .bind(bio, member.orgId)
+  // An org's tags come partly from its bio, so a changed bio queues it for the
+  // daily tagging run (LOOP-348). Not tagged here: that is an LLM call, and an
+  // officer pressing Save shouldn't wait on it. SQLite evaluates the CASE
+  // against the old bio, so saving without edits doesn't re-queue the org.
+  const result = await c.env.DB.prepare(
+    `UPDATE organizations
+        SET bio = ?,
+            tags_stale = CASE WHEN bio IS NOT ? THEN 1 ELSE tags_stale END
+      WHERE id = ?`,
+  )
+    .bind(bio, bio, member.orgId)
     .run();
 
   if ((result.meta as { changes?: number }).changes === 0) {
@@ -1470,22 +1520,25 @@ orgRoutes.post('/:orgId/members', async (c) => {
     ).bind(member.orgId, targetId, role, member.orgId, targetId),
     // Same type and copy style as the transfer route's notification, so the
     // activity list needs no new case.
-    c.env.DB.prepare(
-      `INSERT INTO notifications (user_id, type, title, subtitle, avatar_url, org_id)
-       SELECT ?, 'org_role_change', ?, ?, ?, ?
-        WHERE EXISTS (SELECT 1 FROM org_members
-                       WHERE org_id = ? AND user_id = ? AND role = ?)`,
-    ).bind(
-      targetId,
-      org?.name ?? 'Your organization',
-      role === 'admin'
-        ? 'You are now an admin of this organization.'
-        : 'You are now an editor of this organization.',
-      org?.profile_picture ?? null,
-      member.orgId,
-      member.orgId,
-      targetId,
-      role,
+    notificationStatement(
+      c.env.DB,
+      {
+        userId: targetId,
+        type: 'org_role_change',
+        title: org?.name ?? 'Your organization',
+        subtitle:
+          role === 'admin'
+            ? 'You are now an admin of this organization.'
+            : 'You are now an editor of this organization.',
+        avatarUrl: org?.profile_picture ?? null,
+        thumbnailUrl: null,
+        eventId: null,
+        orgId: member.orgId,
+      },
+      {
+        sql: 'SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ? AND role = ?',
+        params: [member.orgId, targetId, role],
+      },
     ),
   ])) as { meta: { changes?: number } }[];
   if ((inserted?.meta?.changes ?? 0) === 0) return c.json({ error: 'PROMOTE_FAILED' }, 409);
@@ -1622,18 +1675,22 @@ orgRoutes.post('/:orgId/transfer', async (c) => {
     ).bind(member.orgId, member.userId, member.orgId, targetId),
     // Tell the new admin, in the same transaction so a failed transfer can't
     // announce itself. Guarded the same way.
-    c.env.DB.prepare(
-      `INSERT INTO notifications (user_id, type, title, subtitle, avatar_url, org_id)
-       SELECT ?, 'org_role_change', ?, 'You are now an admin of this organization.', ?, ?
-        WHERE EXISTS (SELECT 1 FROM org_members t
-                       WHERE t.org_id = ? AND t.user_id = ? AND t.role = 'admin')`,
-    ).bind(
-      targetId,
-      org?.name ?? 'Your organization',
-      org?.profile_picture ?? null,
-      member.orgId,
-      member.orgId,
-      targetId,
+    notificationStatement(
+      c.env.DB,
+      {
+        userId: targetId,
+        type: 'org_role_change',
+        title: org?.name ?? 'Your organization',
+        subtitle: 'You are now an admin of this organization.',
+        avatarUrl: org?.profile_picture ?? null,
+        thumbnailUrl: null,
+        eventId: null,
+        orgId: member.orgId,
+      },
+      {
+        sql: `SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ? AND role = 'admin'`,
+        params: [member.orgId, targetId],
+      },
     ),
   ]);
 
@@ -2374,6 +2431,9 @@ orgRoutes.post('/:orgId/socials', async (c) => {
   if (!member.ok) return c.json({ error: member.error }, member.status);
   if (member.role !== 'admin') return c.json({ error: 'FORBIDDEN' }, 403);
 
+  const suspended = await refuseIfSuspended(c, member.userId);
+  if (suspended) return suspended;
+
   const body = await c.req.json().catch(() => null);
   const platform = body && typeof body.platform === 'string' ? body.platform : '';
   const rawUrl = body && typeof body.url === 'string' ? body.url : '';
@@ -2738,9 +2798,39 @@ async function teamView(db: D1Database, post: OrgPost, userId: number): Promise<
   return out;
 }
 
+/** Did this edit touch anything the moderation check reads? (LOOP-402) */
+function editsPostWords(v: { title?: unknown; body?: unknown; poll_options?: unknown }): boolean {
+  return v.title !== undefined || v.body !== undefined || v.poll_options !== undefined;
+}
+
+/** The post as moderation left it. */
+async function rereadPost(db: D1Database, orgId: number, post: OrgPost): Promise<OrgPost> {
+  const row = await getOrgPostRow(db, orgId, post.id);
+  return row ? toPost(row) : post;
+}
+
+/**
+ * An unpublished post goes back to unseen while its new words are checked, or
+ * "edit and post now" would notify everyone before the check has run.
+ */
+async function holdScheduledEdit(env: Env, postId: number, edited: boolean): Promise<void> {
+  if (edited && isEnforcing(env)) await setState(env.DB, 'org_post', postId, 'pending');
+}
+
+function moderatePost(
+  c: Context<{ Bindings: Env }>,
+  postId: number,
+  authorUserId: number,
+  trigger: 'create' | 'edit',
+): Promise<ModerationResult | null> {
+  return moderate(c, { contentType: 'org_post', contentId: postId, trigger, authorUserId });
+}
+
 orgRoutes.post('/:orgId/posts', async (c) => {
   const member = await resolveMembership(c);
   if (!member.ok) return c.json({ error: member.error }, member.status);
+  const suspended = await refuseIfSuspended(c, member.userId);
+  if (suspended) return suspended;
   const db = c.env.DB;
 
   const sub = await readPostSubmission(c.req.raw);
@@ -2772,7 +2862,7 @@ orgRoutes.post('/:orgId/posts', async (c) => {
       )
     : null;
 
-  const post = await createOrgPost(db, member.orgId, member.userId, {
+  let post = await createOrgPost(db, member.orgId, member.userId, {
     body: v.body!,
     pinned: v.pinned ?? false,
     pin48h: v.pin_48h ?? false,
@@ -2792,16 +2882,28 @@ orgRoutes.post('/:orgId/posts', async (c) => {
             closesAt: v.poll_closes_at ?? null,
           }
         : null,
+    moderationState: initialState(c.env),
   });
 
   // Awaited but never allowed to fail the request (notifyPublished catches),
   // for the reason the event create handler gives: the post is already
   // written, and a 500 here would make the officer post it again and
   // double-notify whoever did hear.
-  if (post && post.status === 'published') {
+  // While moderation is enforcing, it sends these once the check has passed.
+  if (post && post.status === 'published' && !isEnforcing(c.env)) {
     await notifyPublished(db, member.orgId, post.id, member.userId);
   }
-  return c.json({ post: post ? await teamView(db, post, member.userId) : post }, 201);
+  // Scheduled posts are checked now rather than when they go out, so there is
+  // time to act on the answer (LOOP-402).
+  const moderation = post ? await moderatePost(c, post.id, member.userId, 'create') : null;
+  if (moderation && post) post = await rereadPost(db, member.orgId, post);
+  return c.json(
+    {
+      post: post ? await teamView(db, post, member.userId) : post,
+      ...(moderation && { moderation }),
+    },
+    201,
+  );
 });
 
 // PATCH: body, title, type and the pins on any post. Audience, push, event,
@@ -2813,6 +2915,8 @@ orgRoutes.post('/:orgId/posts', async (c) => {
 orgRoutes.patch('/:orgId/posts/:postId', async (c) => {
   const member = await resolveMembership(c);
   if (!member.ok) return c.json({ error: member.error }, member.status);
+  const suspended = await refuseIfSuspended(c, member.userId);
+  if (suspended) return suspended;
   const db = c.env.DB;
 
   const postId = parseInt(c.req.param('postId'), 10);
@@ -2878,11 +2982,19 @@ orgRoutes.patch('/:orgId/posts/:postId', async (c) => {
     ...poll.update,
   });
   if (!post) return c.json({ error: 'POST_NOT_FOUND' }, 404);
+  if (scheduled) await holdScheduledEdit(c.env, postId, editsPostWords(v));
   if (publishNow && (await publishPost(db, member.orgId, postId))) {
     const row = await getOrgPostRow(db, member.orgId, postId);
     if (row) post = toPost(row);
   }
-  return c.json({ post: await teamView(db, post, member.userId) });
+  const moderation = editsPostWords(v)
+    ? await moderatePost(c, postId, member.userId, 'edit')
+    : null;
+  if (moderation) post = await rereadPost(db, member.orgId, post);
+  return c.json({
+    post: await teamView(db, post, member.userId),
+    ...(moderation && { moderation }),
+  });
 });
 
 orgRoutes.delete('/:orgId/posts/:postId', async (c) => {
@@ -2931,6 +3043,8 @@ orgRoutes.get('/:orgId/posts/scheduled', async (c) => {
 orgRoutes.patch('/:orgId/posts/scheduled/:postId', async (c) => {
   const member = await resolveMembership(c);
   if (!member.ok) return c.json({ error: member.error }, member.status);
+  const suspended = await refuseIfSuspended(c, member.userId);
+  if (suspended) return suspended;
   const db = c.env.DB;
 
   const postId = parseInt(c.req.param('postId'), 10);
@@ -3020,11 +3134,19 @@ orgRoutes.patch('/:orgId/posts/scheduled/:postId', async (c) => {
   if (newImageKey || removeImage) await dropImage((existing.image_key as string | null) ?? null);
 
   let post = result;
+  await holdScheduledEdit(c.env, postId, editsPostWords(v));
   if (publishNow && (await publishPost(db, member.orgId, postId))) {
     const row = await getOrgPostRow(db, member.orgId, postId);
     if (row) post = toPost(row);
   }
-  return c.json({ post: await teamView(db, post, member.userId) });
+  const moderation = editsPostWords(v)
+    ? await moderatePost(c, postId, member.userId, 'edit')
+    : null;
+  if (moderation) post = await rereadPost(db, member.orgId, post);
+  return c.json({
+    post: await teamView(db, post, member.userId),
+    ...(moderation && { moderation }),
+  });
 });
 
 orgRoutes.delete('/:orgId/posts/scheduled/:postId', async (c) => {
@@ -3080,8 +3202,23 @@ orgRoutes.post('/:orgId/posts/:postId/vote', async (c) => {
   }
   const fresh = await getOrgPostRow(db, orgId, postId);
   if (!fresh) return c.json({ error: 'POST_NOT_FOUND' }, 404);
-  const [post] = await attachPolls(db, [toPost(fresh)], viewer);
+  const [post] = await attachPolls(db, [postFor(fresh, viewer)], viewer);
   return c.json({ post });
+});
+
+// POST /orgs/:orgId/posts/:postId/appeal -- as for events, by any officer.
+orgRoutes.post('/:orgId/posts/:postId/appeal', async (c) => {
+  const member = await resolveMembership(c);
+  if (!member.ok) return c.json({ error: member.error }, member.status);
+  const postId = parseInt(c.req.param('postId'), 10);
+  if (Number.isNaN(postId) || !(await getOrgPostRow(c.env.DB, member.orgId, postId))) {
+    return c.json({ error: 'POST_NOT_FOUND' }, 404);
+  }
+  const body = (await c.req.json().catch(() => null)) as { explanation?: unknown } | null;
+  return appealResponse(
+    c,
+    await fileAppeal(c, 'org_post', postId, member.userId, body?.explanation),
+  );
 });
 
 // GET /orgs/:orgId/posts/:postId/image -- the post's photo (LOOP-372), to
@@ -3202,6 +3339,7 @@ orgRoutes.get('/:orgId/profile/events', async (c) => {
        LEFT JOIN organizations o ON e.host_organization_id = o.id
       WHERE e.host_organization_id = ?
         AND e.is_archived = 0
+        AND ${EVENT_NOT_HIDDEN}
         AND ${condition}
       ORDER BY COALESCE(e.start_datetime, e.end_datetime) ${order}
       LIMIT 100`,
@@ -3214,7 +3352,7 @@ orgRoutes.get('/:orgId/profile/events', async (c) => {
        SUM(CASE WHEN ${UPCOMING_CONDITION} THEN 1 ELSE 0 END) AS upcoming,
        SUM(CASE WHEN ${PAST_EVENT_CONDITION} THEN 1 ELSE 0 END) AS past
      FROM events e
-     WHERE e.host_organization_id = ? AND e.is_archived = 0`,
+     WHERE e.host_organization_id = ? AND e.is_archived = 0 AND ${EVENT_NOT_HIDDEN}`,
   )
     .bind(orgId)
     .first();

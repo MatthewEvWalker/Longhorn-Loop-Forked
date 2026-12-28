@@ -269,6 +269,9 @@ const USER_OWNED_TABLES = [
   'event_reports',
   // Reports they made about people, orgs and posts.
   'content_reports',
+  'moderators',
+  'moderation_appeals',
+  'moderation_flags',
   'notifications',
   'user_socials',
   'user_majors',
@@ -302,6 +305,13 @@ const USER_OWNED_TABLES = [
   // stays; marks they made as an officer stay too, detached, below.
   'org_dues_payments',
 ];
+
+/**
+ * The moderation log keeps a copy of what they wrote (LOOP-402), and the
+ * privacy page promises no shadow copy of a deleted account. Its own statement
+ * because the column is author_user_id, not user_id.
+ */
+const DELETE_MODERATION_CHECKS = 'DELETE FROM moderation_checks WHERE author_user_id = ?';
 
 /**
  * The full cascade, in dependency order, as one list to hand to D1's batch()
@@ -418,9 +428,21 @@ export function accountDeletionStatements(
     binds: [userId],
   });
 
+  // What moderators did about them goes too; what they did as one stays, unsigned.
+  statements.push({
+    sql: `DELETE FROM moderation_actions
+           WHERE content_type IN ('account', 'profile') AND content_id = ?`,
+    binds: [userId],
+  });
+  statements.push({
+    sql: 'UPDATE moderation_actions SET moderator_user_id = NULL WHERE moderator_user_id = ?',
+    binds: [userId],
+  });
+
   for (const table of USER_OWNED_TABLES) {
     statements.push({ sql: `DELETE FROM ${table} WHERE user_id = ?`, binds: [userId] });
   }
+  statements.push({ sql: DELETE_MODERATION_CHECKS, binds: [userId] });
 
   // Follows are directional, and both directions are this user's data: the
   // people they followed AND the people who followed them.

@@ -51,8 +51,20 @@ import { SQL_NOW_ISO } from '../lib/eventDatetime';
 import { NOT_DRAFT_CONDITION } from '../lib/eventVisibility';
 import { buildingByCode, listBuildings } from '../lib/utBuildings';
 import { profileEventFilterClause } from '../lib/profileEventFilter';
-import { deleteUserR2Objects, runAfterResponse, userOwnedR2Keys } from '../lib/r2Cleanup';
-import { REPORT_HIDE_THRESHOLD } from './events.worker';
+import {
+  avatarPrefix,
+  coverPrefix,
+  deleteUserR2Objects,
+  runAfterResponse,
+  userOwnedR2Keys,
+} from '../lib/r2Cleanup';
+import { moderate } from '../lib/moderation';
+import { emailModerators, refuseIfSuspended, suspensionOf } from '../lib/moderation/accounts';
+import { appealResponse, fileAppeal } from '../lib/moderation/appeals';
+import { isModerator } from '../lib/moderation/moderators';
+import { getState, moderationFor } from '../lib/moderation/state';
+import { MAX_APPEAL_LENGTH, suspensionText } from '../../../shared/moderation';
+import { EVENT_NOT_HIDDEN, isHiddenState } from '../lib/moderation/visibility';
 
 export const userRoutes = new Hono<{ Bindings: Env }>();
 
@@ -239,11 +251,12 @@ async function readProfileSubmission(request: Request): Promise<ProfileSubmissio
   };
 }
 
-/** Validates and stores an uploaded avatar photo under its own R2 prefix. */
-async function storeAvatarPhoto(
+/** Validates and stores an uploaded photo under `prefix` (avatarPrefix, coverPrefix). */
+async function storeUserPhoto(
   env: Env,
   userId: number,
   file: File,
+  prefix: string,
 ): Promise<{ url: string } | { error: string }> {
   if (!ALLOWED_IMAGE_MIME_TYPES.has(file.type)) {
     return { error: 'Must be a JPEG, PNG, GIF, or WebP image' };
@@ -257,7 +270,7 @@ async function storeAvatarPhoto(
 
   const bytes = new Uint8Array(await file.arrayBuffer());
   const extension = extensionForMimeType(file.type, file.name);
-  const key = `users/avatars/${userId}/${crypto.randomUUID()}.${extension}`;
+  const key = `${prefix}${crypto.randomUUID()}.${extension}`;
   await env.EVENT_IMAGES.put(key, bytes, {
     httpMetadata: { contentType: file.type || 'application/octet-stream' },
     customMetadata: { userId: String(userId) },
@@ -273,6 +286,11 @@ async function storeAvatarPhoto(
 userRoutes.post('/me/profile', async (c) => {
   const user = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
   if (!user) return c.json({ error: 'UNAUTHORIZED' }, 401);
+
+  // Not only first-timers: anyone can call this again to change their name or photo.
+  const existingId = await getUserId(c.env.DB, user.email);
+  const suspended = existingId ? await refuseIfSuspended(c, existingId) : null;
+  if (suspended) return suspended;
 
   const submission = await readProfileSubmission(c.req.raw);
   if (!submission) return c.json({ error: 'INVALID_BODY' }, 400);
@@ -335,7 +353,7 @@ userRoutes.post('/me/profile', async (c) => {
   // but both are stored — removing the photo later should fall back to
   // whichever Bevo the user configured rather than to nothing.
   if (uploadedPhoto) {
-    const stored = await storeAvatarPhoto(c.env, userId, uploadedPhoto);
+    const stored = await storeUserPhoto(c.env, userId, uploadedPhoto, avatarPrefix(userId));
     if ('error' in stored) {
       return c.json({ error: 'INVALID_PHOTO', message: stored.error }, 400);
     }
@@ -380,6 +398,60 @@ userRoutes.get('/buildings', async (c) => {
   const user = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
   if (!user) return c.json({ error: 'UNAUTHORIZED' }, 401);
   return c.json({ buildings: listBuildings().map((b) => ({ code: b.code, name: b.name })) });
+});
+
+// POST /users/me/push-token -- register this phone for push (LOOP-342).
+// Body: { token: string, platform: 'ios' | 'android' }
+//
+// Upserts on the token: the app re-registers on every launch, and a phone that
+// signs into another account must stop getting the last one's notifications.
+userRoutes.post('/me/push-token', async (c) => {
+  const user = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
+  if (!user) return c.json({ error: 'UNAUTHORIZED' }, 401);
+
+  const userId = await getUserId(c.env.DB, user.email);
+  if (!userId) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const token = typeof body?.token === 'string' ? body.token : '';
+  const platform = body?.platform;
+  if (!/^Expo(nent)?PushToken\[[^\]\s]{1,200}\]$/.test(token)) {
+    return c.json({ error: 'INVALID_TOKEN' }, 400);
+  }
+  if (platform !== 'ios' && platform !== 'android') {
+    return c.json({ error: 'INVALID_PLATFORM' }, 400);
+  }
+
+  await c.env.DB.prepare(
+    `INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, ?)
+     ON CONFLICT(token) DO UPDATE SET
+       user_id = excluded.user_id,
+       platform = excluded.platform,
+       last_seen_at = datetime('now')`,
+  )
+    .bind(userId, token, platform)
+    .run();
+
+  return c.json({ success: true });
+});
+
+// DELETE /users/me/push-token -- on sign out. Body: { token: string }
+userRoutes.delete('/me/push-token', async (c) => {
+  const user = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
+  if (!user) return c.json({ error: 'UNAUTHORIZED' }, 401);
+
+  const userId = await getUserId(c.env.DB, user.email);
+  if (!userId) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+
+  const body = await c.req.json().catch(() => null);
+  const token = typeof body?.token === 'string' ? body.token : '';
+  if (!token) return c.json({ error: 'INVALID_TOKEN' }, 400);
+
+  await c.env.DB.prepare('DELETE FROM push_tokens WHERE token = ? AND user_id = ?')
+    .bind(token, userId)
+    .run();
+
+  return c.json({ success: true });
 });
 
 // GET /users/me -- get current user profile
@@ -433,10 +505,19 @@ userRoutes.get('/me', async (c) => {
     .all();
 
   const counts = await getFollowCounts(c.env.DB, userId);
+  const suspension = await suspensionOf(c.env.DB, userId);
 
   return c.json({
     user: {
       ...dbUser,
+      is_moderator: await isModerator(c.env.DB, userId),
+      // LOOP-402. `text` is written here so the banner and the error a refused
+      // post gets can't drift apart.
+      suspension: suspension && {
+        text: suspensionText(suspension.until, suspension.reason),
+        review_requested: !!dbUser.suspension_review_at,
+      },
+      bio_moderation: await moderationFor(c.env.DB, 'profile', userId),
       // Stored as a JSON string by the onboarding upsert. Parse it here so
       // every consumer doesn't have to — and so a legacy plain-string value
       // still comes back as an array rather than exploding.
@@ -473,28 +554,37 @@ userRoutes.patch('/me/profile', async (c) => {
   if (!userId) return c.json({ error: 'USER_NOT_FOUND' }, 404);
 
   // Edit Profile Picture's upload (LOOP-253). A photo can't ride in JSON, so a
-  // multipart PATCH carries exactly one thing — the `photo` part — and nothing
-  // else on the profile is read from it. The picture screen saves on its own,
-  // separately from the Edit Profile form, so there is never a bio or a major
-  // that needs to travel with it.
+  // multipart PATCH carries exactly one thing — the `photo` part, or `cover` for
+  // the cover photo — and nothing else on the profile is read from it. Both save
+  // on their own, separately from the Edit Profile form, so there is never a bio
+  // or a major that needs to travel with one.
   //
   // The Bevo in `avatar_config` is left alone: a photo outranks it on display
   // (AvatarDisplay), and keeping it means removing the photo later can fall
   // back to the Bevo the user built rather than to nothing.
   if ((c.req.header('Content-Type') ?? '').includes('multipart/form-data')) {
+    const suspended = await refuseIfSuspended(c, userId);
+    if (suspended) return suspended;
     const form = await c.req.raw.formData().catch(() => null);
-    const photo = form?.get('photo');
+    const cover = form?.get('cover');
+    const photo = cover ?? form?.get('photo');
     if (!photo || !isFileLike(photo) || photo.size === 0) {
       return c.json({ error: 'INVALID_PHOTO', message: 'Attach a photo to upload' }, 400);
     }
-    const stored = await storeAvatarPhoto(c.env, userId, photo);
+    const stored = await storeUserPhoto(
+      c.env,
+      userId,
+      photo,
+      cover ? coverPrefix(userId) : avatarPrefix(userId),
+    );
     if ('error' in stored) {
       return c.json({ error: 'INVALID_PHOTO', message: stored.error }, 400);
     }
-    await c.env.DB.prepare('UPDATE users SET profile_photo_url = ? WHERE id = ?')
+    const column = cover ? 'cover_photo_url' : 'profile_photo_url';
+    await c.env.DB.prepare(`UPDATE users SET ${column} = ? WHERE id = ?`)
       .bind(stored.url, userId)
       .run();
-    return c.json({ message: 'PROFILE_UPDATED', profile_photo_url: stored.url });
+    return c.json({ message: 'PROFILE_UPDATED', [column]: stored.url });
   }
 
   const body = await c.req.json().catch(() => null);
@@ -506,6 +596,7 @@ userRoutes.patch('/me/profile', async (c) => {
     avatar,
     avatar_config,
     profile_photo_url,
+    cover_photo_url,
     year_classification,
     unique_classification,
     bio,
@@ -520,6 +611,9 @@ userRoutes.patch('/me/profile', async (c) => {
   // image on their profile without it ever passing the type and size checks.
   if (profile_photo_url !== undefined && profile_photo_url !== null) {
     return c.json({ error: 'INVALID_PROFILE_PHOTO_URL' }, 400);
+  }
+  if (cover_photo_url !== undefined && cover_photo_url !== null) {
+    return c.json({ error: 'INVALID_COVER_PHOTO_URL' }, 400);
   }
 
   // Figma shows a red asterisk on the name field when it's empty or too long.
@@ -542,6 +636,24 @@ userRoutes.patch('/me/profile', async (c) => {
     // client that ignores maxLength shouldn't be able to sneak past the cap by
     // padding with whitespace.
     if (bio.length > MAX_BIO) return c.json({ error: 'BIO_TOO_LONG', max: MAX_BIO }, 400);
+  }
+
+  // A suspended student can't put up new words (LOOP-402). Compared with what is
+  // saved because Edit Profile sends every field each time, and changing a major
+  // or an interest, or clearing a bio, is still fine.
+  const suspended = await refuseIfSuspended(c, userId);
+  if (suspended) {
+    const now = await c.env.DB.prepare('SELECT first_name, last_name, bio FROM users WHERE id = ?')
+      .bind(userId)
+      .first<{ first_name: string | null; last_name: string | null; bio: string | null }>();
+    const newBio = bio === undefined ? null : normalizeBio(bio as string | null);
+    if (
+      (first_name !== undefined && (first_name as string).trim() !== now?.first_name) ||
+      (last_name !== undefined && (last_name as string).trim() !== now?.last_name) ||
+      (newBio !== null && newBio !== now?.bio)
+    ) {
+      return suspended;
+    }
   }
 
   // Home building (LOOP-340): a code from GET /users/buildings, or null / ""
@@ -590,6 +702,10 @@ userRoutes.patch('/me/profile', async (c) => {
     sets.push('profile_photo_url = ?');
     binds.push(null);
   }
+  if (cover_photo_url !== undefined) {
+    sets.push('cover_photo_url = ?');
+    binds.push(null);
+  }
   if (year_classification !== undefined) {
     sets.push('year_classification = ?');
     binds.push(year_classification);
@@ -612,6 +728,17 @@ userRoutes.patch('/me/profile', async (c) => {
     await c.env.DB.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`)
       .bind(...binds)
       .run();
+  }
+
+  // A bio that was taken down comes back once it is changed to something that
+  // passes. Any other bio is not checked (LOOP-402 leaves that for later).
+  if (bio !== undefined && isHiddenState(await getState(c.env.DB, 'profile', userId))) {
+    await moderate(c, {
+      contentType: 'profile',
+      contentId: userId,
+      trigger: 'edit',
+      authorUserId: userId,
+    });
   }
 
   // Interests and majors are replace-all, matching the onboarding endpoint.
@@ -675,6 +802,9 @@ userRoutes.post('/me/socials', async (c) => {
 
   const userId = await getUserId(c.env.DB, user.email);
   if (!userId) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+
+  const suspended = await refuseIfSuspended(c, userId);
+  if (suspended) return suspended;
 
   const body = await c.req.json().catch(() => null);
   const platform = body && typeof body.platform === 'string' ? body.platform : '';
@@ -841,8 +971,8 @@ function windowFor(tab: MyEventTab): string {
  *   UPCOMING_CONDITION does not exclude it, and is deliberately left alone
  *   here: it is shared with the org console and the public profile grids
  *   (orgs.worker.ts imports it), whose cancelled-event rules are their own.
- * - Reported by the caller, or past REPORT_HIDE_THRESHOLD reports from anyone:
- *   the same two rules as loadCandidates in feed.worker.ts.
+ * - Reported by the caller, or hidden by moderation (LOOP-402): the same two
+ *   rules as loadCandidates in feed.worker.ts.
  *
  * Posted is exempt. It is the host's own record, and its Manage sheet is how a
  * host deletes an event -- hiding a mass-reported event from its own host
@@ -856,11 +986,11 @@ function hiddenFromCollection(tab: MyEventTab, userId: number): { sql: string; p
   if (tab === 'posted') return { sql: '', params: [] };
   return {
     sql: `AND COALESCE(e.status, 'active') <> 'cancelled'
-          AND (SELECT COUNT(*) FROM event_reports er WHERE er.event_id = e.id) < ?
+          AND ${EVENT_NOT_HIDDEN}
           AND NOT EXISTS (
             SELECT 1 FROM event_reports er2 WHERE er2.event_id = e.id AND er2.user_id = ?
           )`,
-    params: [REPORT_HIDE_THRESHOLD, userId],
+    params: [userId],
   };
 }
 
@@ -1183,6 +1313,7 @@ async function fetchPastEvents(db: D1Database, userId: number, group: PastGroup,
        LEFT JOIN organizations o ON e.host_organization_id = o.id
        WHERE ${where}
          AND ${PAST_EVENT_CONDITION}
+         ${group === 'created' ? '' : `AND ${EVENT_NOT_HIDDEN}`}
          ${blocked.sql}
        ORDER BY COALESCE(e.end_datetime, e.start_datetime) DESC
        LIMIT ?`,
@@ -1516,7 +1647,7 @@ userRoutes.get('/me/blocks', async (c) => {
 
 /** The subset of a user row a stranger may see. Notably not `email`. */
 const PUBLIC_USER_COLUMNS =
-  'id, first_name, last_name, avatar, avatar_config, profile_photo_url, bio, year_classification, unique_classification';
+  'id, first_name, last_name, avatar, avatar_config, profile_photo_url, cover_photo_url, bio, year_classification, unique_classification, moderation_state';
 
 // GET /users/:userId/profile
 //
@@ -1601,6 +1732,9 @@ userRoutes.get('/:userId/profile', async (c) => {
   return c.json({
     user: {
       ...dbUser,
+      // Taken down after a report (LOOP-402). Only its owner still sees it.
+      bio: isHiddenState(dbUser.moderation_state) && targetId !== viewerId ? null : dbUser.bio,
+      moderation_state: undefined,
       unique_classification: parseUniqueClassification(dbUser.unique_classification),
       majors: majors.results.map((r) => r.major),
       tags: tags.results.map((r) => r.tag),
@@ -1706,6 +1840,7 @@ userRoutes.get('/:userId/profile/events', async (c) => {
        FROM events e
        LEFT JOIN organizations o ON e.host_organization_id = o.id
       WHERE e.created_by_user_id = ?
+        AND ${EVENT_NOT_HIDDEN}
         AND ${condition}
       ORDER BY COALESCE(e.start_datetime, e.end_datetime) ${order}
       LIMIT 100`,
@@ -1718,7 +1853,7 @@ userRoutes.get('/:userId/profile/events', async (c) => {
        SUM(CASE WHEN ${UPCOMING_CONDITION} THEN 1 ELSE 0 END) AS upcoming,
        SUM(CASE WHEN ${PAST_EVENT_CONDITION} THEN 1 ELSE 0 END) AS past
      FROM events e
-     WHERE e.created_by_user_id = ?`,
+     WHERE e.created_by_user_id = ? AND ${EVENT_NOT_HIDDEN}`,
   )
     .bind(targetId)
     .first();
@@ -1734,6 +1869,42 @@ userRoutes.get('/:userId/profile/events', async (c) => {
       past: Number(countRow?.past ?? 0),
     },
   });
+});
+
+// POST /users/me/appeal -- another look at a bio that was taken down (LOOP-402).
+userRoutes.post('/me/appeal', async (c) => {
+  const auth = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
+  if (!auth) return c.json({ error: 'UNAUTHORIZED' }, 401);
+  const userId = await getUserId(c.env.DB, auth.email);
+  if (!userId) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+  const body = (await c.req.json().catch(() => null)) as { explanation?: unknown } | null;
+  return appealResponse(c, await fileAppeal(c, 'profile', userId, userId, body?.explanation));
+});
+
+// POST /users/me/suspension-review -- a suspended student asks for a person to
+// look again. Always a person: no AI is involved in suspensions. Body: { note }
+userRoutes.post('/me/suspension-review', async (c) => {
+  const auth = await getAuthUser(c.req.header('Authorization'), c.env.JWT_SECRET);
+  if (!auth) return c.json({ error: 'UNAUTHORIZED' }, 401);
+  const userId = await getUserId(c.env.DB, auth.email);
+  if (!userId) return c.json({ error: 'USER_NOT_FOUND' }, 404);
+  if (!(await suspensionOf(c.env.DB, userId))) return c.json({ error: 'NOT_SUSPENDED' }, 409);
+
+  const body = (await c.req.json().catch(() => null)) as { note?: unknown } | null;
+  const note = typeof body?.note === 'string' ? body.note.trim().slice(0, MAX_APPEAL_LENGTH) : '';
+  if (!note) return c.json({ error: 'MISSING_NOTE' }, 400);
+  const asked = await c.env.DB.prepare(
+    `UPDATE users SET suspension_review_note = ?, suspension_review_at = datetime('now')
+      WHERE id = ? AND suspension_review_at IS NULL
+      RETURNING first_name || ' ' || last_name AS name`,
+  )
+    .bind(note, userId)
+    .first<{ name: string }>();
+  if (!asked) return c.json({ error: 'ALREADY_REQUESTED' }, 409);
+  await emailModerators(c.env, 'A suspended student asked for a review', [
+    { title: asked.name, lines: [note] },
+  ]);
+  return c.json({ ok: true });
 });
 
 // POST /users/:userId/block -- the Block action on the Follow control.
