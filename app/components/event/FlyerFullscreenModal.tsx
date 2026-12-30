@@ -9,24 +9,14 @@
 // is no image-zoom library in the app, and pulling one in for the platform that
 // already fills the screen with the image was not worth the dependency.
 
-import CloseIcon from '@/assets/images/modal-close.svg';
+import HeaderButton from '@/app/components/buttons/HeaderButton';
 import React from 'react';
-import {
-  Image,
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  View,
-  useWindowDimensions,
-} from 'react-native';
+import { Image, Modal, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 // theme-exempt: a media viewer is black in both themes, so the flyer is never
-// framed by a light surface, and the controls on it are white for the same reason.
+// framed by a light surface. The close button is the dark glass HeaderButton.
 const BACKDROP = '#000000';
-const CONTROL_FILL = 'rgba(255,255,255,0.18)';
-const CONTROL_ICON = '#FFFFFF';
 
 interface FlyerFullscreenModalProps {
   visible: boolean;
@@ -64,15 +54,13 @@ export default function FlyerFullscreenModal({ visible, uri, onClose }: FlyerFul
           />
         </ScrollView>
 
-        <Pressable
-          accessibilityRole="button"
+        {/* At the safe-area top, 20pt in, as in the header-button spec. */}
+        <HeaderButton
+          type="close"
           accessibilityLabel="Close flyer"
           onPress={onClose}
-          hitSlop={8}
-          style={[styles.close, { top: insets.top + 12 }]}
-        >
-          <CloseIcon width={14} height={14} color={CONTROL_ICON} />
-        </Pressable>
+          style={[styles.close, { top: insets.top }]}
+        />
       </View>
     </Modal>
   );
@@ -85,12 +73,6 @@ const styles = StyleSheet.create({
   },
   close: {
     position: 'absolute',
-    right: 16,
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: CONTROL_FILL,
-    alignItems: 'center',
-    justifyContent: 'center',
+    right: 20,
   },
 });

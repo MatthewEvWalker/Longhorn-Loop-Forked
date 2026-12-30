@@ -2,6 +2,7 @@ import EventFeedbackPrompt from '@/app/components/event/EventFeedbackPrompt';
 import EventFlyerPlaceholder from '@/app/components/EventFlyerPlaceholder';
 import EventRouteCard from '@/app/components/event/EventRouteCard';
 import FlyerFullscreenModal from '@/app/components/event/FlyerFullscreenModal';
+import HeaderButton, { HEADER_BUTTON_SIZE } from '@/app/components/buttons/HeaderButton';
 import InfoRow, { RowAvatar, RowBadge, RowButton } from '@/app/components/event/InfoRow';
 import ExpandableText from '@/app/components/ExpandableText';
 import FadingNotice from '@/app/components/FadingNotice';
@@ -19,15 +20,12 @@ import FadingNotice from '@/app/components/FadingNotice';
 // Up next card reads, and the open/closed rule is shared (app/lib/checkinOpen).
 // Both routes live on the root stack, so a plain push works from every tab.
 
-import ArrowLeftIcon from '@/assets/images/arrow-left.svg';
 import BookmarkGlyph from '@/app/components/icons/BookmarkGlyph';
 import CalendarAddIcon from '@/assets/images/calendar-add.svg';
 import CalendarIcon from '@/assets/images/calendar.svg';
-import ExpandIcon from '@/assets/images/expand.svg';
 import ExternalLinkIcon from '@/assets/images/external-link.svg';
 import FlagIcon from '@/assets/images/flag.svg';
 import MapIcon from '@/assets/images/map.svg';
-import PencilIcon from '@/assets/images/pencil.svg';
 import EditEventOverlay from '@/app/components/org/EditEventOverlay';
 import ShareIcon from '@/assets/images/share.svg';
 import VerifiedIcon from '@/assets/images/verified.svg';
@@ -76,7 +74,7 @@ import {
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTabBarOverlap } from '@/app/lib/glassTabBar';
-import { MIN_TAP_TARGET, hitSlopFor } from '@/app/lib/sizing';
+import { MIN_TAP_TARGET } from '@/app/lib/sizing';
 import { MOTION } from '@/app/lib/motion';
 import Animated, {
   FadeIn,
@@ -691,15 +689,12 @@ export default function EventDetailScreen() {
               alignItems: 'center',
             }}
           >
-            <TouchableOpacity
-              hitSlop={hitSlopFor(40, 40)}
-              accessibilityRole="button"
+            <HeaderButton
+              type="back"
               accessibilityLabel="Go back"
               onPress={() => router.back()}
               style={styles.backButton}
-            >
-              <ArrowLeftIcon width={24} height={24} color={colors.ink} />
-            </TouchableOpacity>
+            />
             <View
               style={[
                 styles.poster,
@@ -756,14 +751,12 @@ export default function EventDetailScreen() {
         {/* pt-1, was pt-4: the Back button's 44pt band (app/lib/sizing.ts)
             adds ~12 above the label, so the label stays where it was. */}
         <View className="px-5 pt-1">
-          <TouchableOpacity
-            accessibilityRole="button"
+          <HeaderButton
+            type="back"
             accessibilityLabel="Go back"
             onPress={() => router.back()}
-            className="min-h-tap justify-center self-start"
-          >
-            <Text style={{ fontSize: 16, color: colors.accent }}>‹ Back</Text>
-          </TouchableOpacity>
+            style={{ alignSelf: 'flex-start' }}
+          />
         </View>
         <View className="flex-1 items-center justify-center px-8">
           <Text
@@ -858,7 +851,7 @@ export default function EventDetailScreen() {
               // underneath them, and a wide (landscape) flyer spans nearly
               // the full width, so the pencil and expand discs sat on top of
               // the image and the back arrow over its corner. Reserve the
-              // buttons' row (top 12 + 40 tall + 12 gap) so the poster always
+              // buttons' row (44 tall + 12 gap) so the poster always
               // starts below them, whatever its aspect ratio.
               paddingTop: HERO_BUTTON_ROW,
               paddingBottom: 40,
@@ -866,28 +859,22 @@ export default function EventDetailScreen() {
               alignItems: 'center',
             }}
           >
-            <TouchableOpacity
-              hitSlop={hitSlopFor(40, 40)}
-              accessibilityRole="button"
+            <HeaderButton
+              type="back"
               accessibilityLabel="Go back"
               onPress={() => router.back()}
               style={styles.backButton}
-            >
-              <ArrowLeftIcon width={24} height={24} color={colors.ink} />
-            </TouchableOpacity>
+            />
 
             {/* Only offered when there is a real image: the placeholder has
                 nothing more to show at full size. */}
             {event.image_url ? (
-              <TouchableOpacity
-                hitSlop={hitSlopFor(40, 40)}
-                accessibilityRole="button"
+              <HeaderButton
+                type="expand"
                 accessibilityLabel="View flyer fullscreen"
                 onPress={() => setFlyerOpen(true)}
-                style={[styles.expandButton, { backgroundColor: FULLSCREEN_GREY }]}
-              >
-                <ExpandIcon width={20} height={20} color="#FFFFFF" />
-              </TouchableOpacity>
+                style={styles.expandButton}
+              />
             ) : null}
 
             {/* Edit, for whoever the server says may (LOOP-282): the event's
@@ -897,15 +884,15 @@ export default function EventDetailScreen() {
                 had no visible way to fix it. Sits left of expand when both
                 show, so neither moves depending on whether there's a flyer. */}
             {event.can_edit ? (
-              <TouchableOpacity
-                hitSlop={hitSlopFor(40, 40)}
-                accessibilityRole="button"
+              <HeaderButton
+                type="edit"
                 accessibilityLabel="Edit event"
                 onPress={() => setEditing(true)}
-                style={[styles.expandButton, event.image_url ? { right: 64 } : null]}
-              >
-                <PencilIcon width={18} height={18} color={colors.brand} />
-              </TouchableOpacity>
+                style={[
+                  styles.expandButton,
+                  event.image_url ? { right: EDIT_BESIDE_EXPAND } : null,
+                ]}
+              />
             ) : null}
 
             <View
@@ -1248,14 +1235,18 @@ export default function EventDetailScreen() {
   );
 }
 
-/** Space above the poster for the hero's button row: top 12 + 40 tall + 12 gap. */
-const HERO_BUTTON_ROW = 12 + 40 + 12;
-
 /**
- * Behind the white fullscreen icon. One grey for both themes: dark enough for the
- * white icon (5.8:1), and it stands out from the hero whether that is light or dark.
+ * The hero's round buttons (components/buttons/HeaderButton.tsx): 44pt, 20pt in
+ * from each side, flush with the safe-area top as the handoff spec has them.
  */
-const FULLSCREEN_GREY = '#5F6670'; // theme-exempt: same in both, see above
+const HERO_BUTTON_INSET = 20;
+const HERO_BUTTON_GAP = 12;
+
+/** Space above the poster for the hero's button row: the 44pt buttons + 12 gap. */
+const HERO_BUTTON_ROW = HEADER_BUTTON_SIZE + HERO_BUTTON_GAP;
+
+/** Edit sits left of expand when both show, so neither moves with the flyer. */
+const EDIT_BESIDE_EXPAND = HERO_BUTTON_INSET + HEADER_BUTTON_SIZE + HERO_BUTTON_GAP;
 
 /**
  * How far the sheet is drawn past the end of the scroll content. The sheet used
@@ -1266,27 +1257,17 @@ const FULLSCREEN_GREY = '#5F6670'; // theme-exempt: same in both, see above
 const SHEET_OVERHANG = 400;
 
 const makeStyles = (c: ThemeColors, elevation: Elevation) => ({
-  // Bare arrow on the hero, no disc behind it, as in the redesign.
+  // Positions only: the buttons draw themselves (HeaderButton).
   backButton: {
     position: 'absolute' as const,
-    top: 12,
-    left: 16,
-    width: 40,
-    height: 40,
-    alignItems: 'center' as const,
-    justifyContent: 'center' as const,
+    top: 0,
+    left: HERO_BUTTON_INSET,
     zIndex: 10,
   },
   expandButton: {
     position: 'absolute' as const,
-    top: 12,
-    right: 16,
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: c.brandSoft,
-    alignItems: 'center' as const,
-    justifyContent: 'center' as const,
+    top: 0,
+    right: HERO_BUTTON_INSET,
     zIndex: 10,
   },
   // The white sheet that rides up over the bottom of the hero.
